@@ -2158,8 +2158,11 @@ AnyConversation Client::_create_conversation(const ConversationId& id) {
             contacted = ensure_contact(c, identity_id(c, id), true);
         tx.commit();
     }
-    if (created || contacted)
+    if (created || contacted) {
+        _contact_sync_force = true;
         _sync_conversation(id);
+        _contact_sync_force = false;
+    }
     if (created)
         _emit_conversation_added(id);
     return *_conversation(id);
@@ -2363,7 +2366,9 @@ void Client::_set_nickname(const ConversationId& id, std::string_view nickname) 
         tx.commit();
     }
     if (changed) {
+        _contact_sync_force = true;
         _sync_contact(id);
+        _contact_sync_force = false;
         _touch(id);
     }
 }
@@ -2387,7 +2392,9 @@ void Client::_set_priority(const ConversationId& id, int priority) {
     }
 
     if (changed > 0) {
+        _contact_sync_force = true;
         _sync_conversation(id);
+        _contact_sync_force = false;
         _emit_lists_replaced();
     }
 }
@@ -2413,7 +2420,9 @@ void Client::_set_blocked(const ConversationId& id, bool blocked) {
 
     if (!changed)
         return;
+    _contact_sync_force = true;
     _sync_contact(id);
+    _contact_sync_force = false;
     _touch(id);
 }
 
@@ -2469,7 +2478,9 @@ void Client::_delete_conversation(const ConversationId& id, bool keep_messages) 
 
     if (!keep_messages)
         _set_delete_before(id, now);
+    _contact_sync_force = true;
     _sync_conversation(id);
+    _contact_sync_force = false;
 
     if (emptied) {
         _withdraw_orphaned_requests();
@@ -2974,6 +2985,7 @@ void Client::_on_configs_changed(std::span<const config::Namespace> changed) {
                 break;
             case config::Namespace::Contacts:
                 _reconcile_contacts();
+                _contacts_reconciled = true;
                 conversations_moved = true;
                 break;
             default: break;  // The rest land with the configs that model them.
@@ -3569,6 +3581,26 @@ void Client::_sync_contact(const ConversationId& id) {
     // a property of the contact -- so there is nothing here to re-derive it from, and overwriting
     // the entry wholesale would quietly revoke it.
     auto entry = contacts.get_or_construct(hex);
+
+    // A message can create this row before the account's contacts config has
+    // been read. Publishing it then clears a block, a hide, a request, or a
+    // nickname on every device. An explicit block, unblock, hide, rename, or
+    // send sets _contact_sync_force and is published.
+    if (!_contacts_reconciled && !_contact_sync_force) {
+        const int row_priority = convo ? std::get<0>(*convo) : 0;
+        const bool row_nick = nickname && !nickname->empty();
+        auto existing = contacts.get(hex);
+        if (!existing) {
+            if (!(blocked || row_priority != 0 || row_nick))
+                return;
+        } else if (
+                (existing->blocked && !blocked) || (existing->priority < 0 && row_priority >= 0) ||
+                (existing->priority > 0 && row_priority == 0) ||
+                (!existing->nickname.empty() && !row_nick) || (existing->approved && !approved) ||
+                (!existing->approved && approved)) {
+            return;
+        }
+    }
 
     entry.set_name(name.value_or(""));
     entry.set_nickname(nickname.value_or(""));
@@ -4351,7 +4383,9 @@ int64_t Client::_send_message(const ConversationId& id, const OutgoingMessage& m
     }
 
     if (approved) {
+        _contact_sync_force = true;
         _sync_contact(id);
+        _contact_sync_force = false;
         _emit_lists_replaced();
     }
     if (created)
@@ -4550,7 +4584,9 @@ int64_t Client::_send_message(
     }
 
     if (approved) {
+        _contact_sync_force = true;
         _sync_contact(id);
+        _contact_sync_force = false;
         _emit_lists_replaced();
     }
     if (created)

@@ -1129,6 +1129,12 @@ class Client {
     size_t _auto_running = 0;
     bool _auto_pumping = false;
 
+    // False until a contacts config merge from the network has been applied.
+    // Until then an unforced sync must not publish a row over the account config.
+    bool _contacts_reconciled = false;
+    // Set around a block, hide, rename, accept, or send the user just asked for.
+    bool _contact_sync_force = false;
+
     // Starts queued auto-downloads until as many are running as `auto_download_concurrency`
     // allows.  Does nothing when called from within itself, which an auto-download ending as soon
     // as it starts -- a cache hit, or no network -- does: the loop already running picks up the
