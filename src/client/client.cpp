@@ -6254,8 +6254,8 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
 
     auto msgid = msgid_of(content);
 
-    bool created = false, inserted = false, renamed = false, contact_changed = false,
-         approved_them = false;
+    bool created = false, inserted = false, noticed = false, renamed = false,
+         contact_changed = false, approved_them = false;
     int64_t client_id = 0;
     std::vector<std::string> arrived_urls;
     {
@@ -6353,6 +6353,35 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
                            reply_author,
                            reply_ts,
                            reply_msgid) > 0;
+        // Retrieving a row we already stored is the same proof a new insert uses.
+        // Both columns become sent. The row is already on the swarm.
+        if (!inserted && outgoing && msgid) {
+            auto existing = c.prepared_maybe_get<int64_t>(
+                    "SELECT id FROM messages WHERE conversation = ? AND outgoing = 1 AND msgid = ?",
+                    convo.id,
+                    *msgid);
+            if (existing) {
+                client_id = *existing;
+                const int stored = static_cast<int>(SendState::sent);
+                noticed = c.prepared_exec(
+                                  "UPDATE messages SET send_state = ?, sync_send_state = ? "
+                                  "WHERE id = ? AND (send_state IS NULL OR send_state != ? "
+                                  "OR sync_send_state IS NULL OR sync_send_state != ?)",
+                                  stored,
+                                  stored,
+                                  client_id,
+                                  stored,
+                                  stored) > 0;
+                if (!msg.hash.empty()) {
+                    noticed = c.prepared_exec(
+                                      "UPDATE messages SET swarm_hash = ? "
+                                      "WHERE id = ? AND swarm_hash IS NULL",
+                                      msg.hash,
+                                      client_id) > 0 ||
+                              noticed;
+                }
+            }
+        }
         if (inserted) {
             client_id = c.sql.getLastInsertRowid();
             c.prepared_exec(
@@ -6408,6 +6437,8 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
         // this is a gallery rather than being told once and corrected a moment later.
         _auto_download(convo_id, client_id);
         _emit_message(true, client_id);
+    } else if (noticed && client_id > 0) {
+        _emit_message(false, client_id);
     }
     if (inserted || renamed)
         _touch(convo_id);
