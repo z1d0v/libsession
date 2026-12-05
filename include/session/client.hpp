@@ -289,6 +289,12 @@ class Client {
     bool retry_send(int64_t message_id, Conversation::upload_progress on_upload, await_t);
     bool retry_send(int64_t message_id, await_t);
 
+    /// Stores the copy our other devices read, and only that copy.
+    /// The recipient copy is left alone. Does nothing unless that copy is
+    /// already stored and the sync copy is interrupted or failed, so a send
+    /// whose result is still unknown is not sent again.
+    bool sync_delivered(int64_t message_id, await_t);
+
     /// Deletes one message from this device: its body, its decrypted content and everything it
     /// recorded about its attachments go, and what is left says only that someone said something
     /// here and when.
@@ -1129,6 +1135,12 @@ class Client {
     size_t _auto_running = 0;
     bool _auto_pumping = false;
 
+    // False until a contacts config merge from the network has been applied.
+    // Until then an unforced sync must not publish a row over the account config.
+    bool _contacts_reconciled = false;
+    // Set around a block, hide, rename, accept, or send the user just asked for.
+    bool _contact_sync_force = false;
+
     // Starts queued auto-downloads until as many are running as `auto_download_concurrency`
     // allows.  Does nothing when called from within itself, which an auto-download ending as soon
     // as it starts -- a cache hit, or no network -- does: the loop already running picks up the
@@ -1217,6 +1229,7 @@ class Client {
     void _fail_attachment_send(int64_t client_id, bool permanent = false);
 
     bool _retry_send(int64_t client_id, Conversation::upload_progress on_upload);
+    bool _sync_delivered(int64_t client_id);
 
     // Wraps a progress callback so each report reaches the application through the dispatcher, and
     // returns an empty function when given one — so a download can skip reporting entirely rather

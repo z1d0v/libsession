@@ -776,6 +776,10 @@ bool Client::retry_send(int64_t message_id, await_t) {
     return retry_send(message_id, nullptr, await);
 }
 
+bool Client::sync_delivered(int64_t message_id, await_t) {
+    return call_get([this, message_id] { return _sync_delivered(message_id); });
+}
+
 void Client::message_debug(int64_t message_id, result_function<std::optional<std::string>> cb) {
     _async([this, message_id] { return _message_debug(message_id); }, std::move(cb));
 }
@@ -2222,8 +2226,11 @@ AnyConversation Client::_create_conversation(const ConversationId& id) {
             contacted = ensure_contact(c, identity_id(c, id), true);
         tx.commit();
     }
-    if (created || contacted)
+    if (created || contacted) {
+        _contact_sync_force = true;
         _sync_conversation(id);
+        _contact_sync_force = false;
+    }
     if (created)
         _emit_conversation_added(id);
     return *_conversation(id);
@@ -2427,7 +2434,9 @@ void Client::_set_nickname(const ConversationId& id, std::string_view nickname) 
         tx.commit();
     }
     if (changed) {
+        _contact_sync_force = true;
         _sync_contact(id);
+        _contact_sync_force = false;
         _touch(id);
     }
 }
@@ -2451,7 +2460,9 @@ void Client::_set_priority(const ConversationId& id, int priority) {
     }
 
     if (changed > 0) {
+        _contact_sync_force = true;
         _sync_conversation(id);
+        _contact_sync_force = false;
         _emit_lists_replaced();
     }
 }
@@ -2477,7 +2488,9 @@ void Client::_set_blocked(const ConversationId& id, bool blocked) {
 
     if (!changed)
         return;
+    _contact_sync_force = true;
     _sync_contact(id);
+    _contact_sync_force = false;
     _touch(id);
 }
 
@@ -2533,7 +2546,9 @@ void Client::_delete_conversation(const ConversationId& id, bool keep_messages) 
 
     if (!keep_messages)
         _set_delete_before(id, now);
+    _contact_sync_force = true;
     _sync_conversation(id);
+    _contact_sync_force = false;
 
     if (emptied) {
         _withdraw_orphaned_requests();
@@ -3041,6 +3056,7 @@ void Client::_on_configs_changed(std::span<const config::Namespace> changed) {
                 break;
             case config::Namespace::Contacts:
                 _reconcile_contacts();
+                _contacts_reconciled = true;
                 conversations_moved = true;
                 break;
             default: break;  // The rest land with the configs that model them.
@@ -3636,6 +3652,27 @@ void Client::_sync_contact(const ConversationId& id) {
     // a property of the contact -- so there is nothing here to re-derive it from, and overwriting
     // the entry wholesale would quietly revoke it.
     auto entry = contacts.get_or_construct(hex);
+
+    // A message can create this row before the account's contacts config has
+    // been read. Publishing it then clears a block, a hide, a request, or a
+    // nickname on every device. An explicit block, unblock, hide, rename, or
+    // send sets _contact_sync_force and is published.
+    if (!_contacts_reconciled && !_contact_sync_force) {
+        const int row_priority = convo ? std::get<0>(*convo) : 0;
+        const bool row_nick = nickname && !nickname->empty();
+        auto existing = contacts.get(hex);
+        if (!existing) {
+            if (!(blocked || row_priority != 0 || row_nick))
+                return;
+        } else if ((existing->blocked && !blocked) ||
+                   (existing->priority < 0 && row_priority >= 0) ||
+                   (existing->priority > 0 && row_priority == 0) ||
+                   (!existing->nickname.empty() && !row_nick) ||
+                   (existing->approved && !approved) ||
+                   (!existing->approved && approved)) {
+            return;
+        }
+    }
 
     entry.set_name(name.value_or(""));
     entry.set_nickname(nickname.value_or(""));
@@ -4425,7 +4462,9 @@ int64_t Client::_send_message(const ConversationId& id, const OutgoingMessage& m
     }
 
     if (approved) {
+        _contact_sync_force = true;
         _sync_contact(id);
+        _contact_sync_force = false;
         _emit_lists_replaced();
     }
     if (created)
@@ -4630,7 +4669,9 @@ int64_t Client::_send_message(
     }
 
     if (approved) {
+        _contact_sync_force = true;
         _sync_contact(id);
+        _contact_sync_force = false;
         _emit_lists_replaced();
     }
     if (created)
@@ -4914,6 +4955,75 @@ bool Client::_retry_send(int64_t client_id, Conversation::upload_progress on_upl
     // ones that already got up are not sent again, and a message needing none goes straight to
     // being dispatched.
     _upload_next(client_id, std::move(handler));
+    return true;
+}
+
+bool Client::_sync_delivered(int64_t client_id) {
+    for (const auto& [core_id, mapped] : _sync_sends) {
+        (void)core_id;
+        if (mapped == client_id)
+            return false;
+    }
+
+    std::string raw;
+    int64_t timestamp = 0;
+    {
+        auto c = core.database().conn();
+        auto row = c.prepared_maybe_get<int, std::optional<int>, std::optional<int>, int64_t>(
+                "SELECT outgoing, send_state, sync_send_state, timestamp FROM messages WHERE id = ?",
+                client_id);
+        if (!row)
+            return false;
+        auto [outgoing, state, sync_state, ts] = *row;
+        if (!outgoing || !state || !sync_state)
+            return false;
+        if (static_cast<SendState>(*state) != SendState::sent)
+            return false;
+        auto sync = static_cast<SendState>(*sync_state);
+        // pending and sending are still in this process. sent is already stored.
+        // interrupted and failed are the copies a dead process did not finish.
+        if (sync != SendState::interrupted && sync != SendState::failed)
+            return false;
+        auto stored = c.prepared_maybe_get<std::string>(
+                "SELECT content FROM message_raw_content WHERE message = ?", client_id);
+        if (!stored || stored->empty())
+            return false;
+        raw = std::move(*stored);
+        timestamp = ts;
+        c.prepared_exec(
+                "UPDATE messages SET sync_send_state = ? WHERE id = ?",
+                static_cast<int>(SendState::pending),
+                client_id);
+    }
+
+    SessionProtos::Content content;
+    if (!content.ParseFromString(raw)) {
+        auto c = core.database().conn();
+        c.prepared_exec(
+                "UPDATE messages SET sync_send_state = ? WHERE id = ?",
+                static_cast<int>(SendState::interrupted),
+                client_id);
+        return false;
+    }
+
+    int64_t sync_id = 0;
+    try {
+        sync_id = core.send_dm(core.globals.session_id(), content, from_epoch_ms(timestamp));
+    } catch (const std::exception& ex) {
+        log::warning(cat, "sync copy of message {} was not stored: {}", client_id, ex.what());
+        auto c = core.database().conn();
+        c.prepared_exec(
+                "UPDATE messages SET sync_send_state = ? WHERE id = ?",
+                static_cast<int>(SendState::interrupted),
+                client_id);
+        return false;
+    }
+
+    _sync_sends[sync_id] = client_id;
+    if (auto stashed = _early_status.extract(sync_id)) {
+        auto& [status, hash] = stashed.mapped();
+        _apply_send_status(client_id, status, true, opt_view(hash));
+    }
     return true;
 }
 
@@ -6370,7 +6480,7 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
 
     auto msgid = msgid_of(content);
 
-    bool created = false, inserted = false, renamed = false, contact_changed = false,
+    bool created = false, inserted = false, noticed = false, renamed = false, contact_changed = false,
          approved_them = false;
     int64_t client_id = 0;
     std::vector<std::string> arrived_urls;
@@ -6469,6 +6579,35 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
                            reply_author,
                            reply_ts,
                            reply_msgid) > 0;
+        // Retrieving a row we already stored is the same proof a new insert uses.
+        // Both columns become sent. The row is already on the swarm.
+        if (!inserted && outgoing && msgid) {
+            auto existing = c.prepared_maybe_get<int64_t>(
+                    "SELECT id FROM messages WHERE conversation = ? AND outgoing = 1 AND msgid = ?",
+                    convo.id,
+                    *msgid);
+            if (existing) {
+                client_id = *existing;
+                const int stored = static_cast<int>(SendState::sent);
+                noticed = c.prepared_exec(
+                                  "UPDATE messages SET send_state = ?, sync_send_state = ? "
+                                  "WHERE id = ? AND (send_state IS NULL OR send_state != ? "
+                                  "OR sync_send_state IS NULL OR sync_send_state != ?)",
+                                  stored,
+                                  stored,
+                                  client_id,
+                                  stored,
+                                  stored) > 0;
+                if (!msg.hash.empty()) {
+                    noticed = c.prepared_exec(
+                                      "UPDATE messages SET swarm_hash = ? "
+                                      "WHERE id = ? AND swarm_hash IS NULL",
+                                      msg.hash,
+                                      client_id) > 0
+                            || noticed;
+                }
+            }
+        }
         if (inserted) {
             client_id = c.sql.getLastInsertRowid();
             c.prepared_exec(
@@ -6541,6 +6680,8 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
         // this is a gallery rather than being told once and corrected a moment later.
         _auto_download(convo_id, client_id);
         _emit_message(true, client_id);
+    } else if (noticed && client_id > 0) {
+        _emit_message(false, client_id);
     }
     if (inserted || renamed)
         _touch(convo_id);
