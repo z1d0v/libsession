@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <charconv>
+#include <mutex>
+#include <unordered_map>
 #include <debug_print.hpp>
 #include <fstream>
 #include <oxen/log.hpp>
@@ -74,6 +76,54 @@ static SessionProtos::DataMessage* fill_outgoing_content(
 /// The name the sender calls themselves. Desktop puts this on the DataMessage, and the receiver
 /// stores it from that profile even when the message is still a request. Contacts config is a
 /// separate copy for our own devices and is not how the other person learns the name.
+static void attach_conversation_expiry(SessionProtos::Content& content, int mode, int64_t seconds) {
+    // A positive timer rides on the message. Zero is Off: the field has to be
+    // present, or the other side keeps applying the timer it learned earlier.
+    if (mode == static_cast<int>(config::expiration_mode::after_send) && seconds > 0)
+        content.set_expirationtype(SessionProtos::Content::DELETE_AFTER_SEND);
+    else if (mode == static_cast<int>(config::expiration_mode::after_read) && seconds > 0)
+        content.set_expirationtype(SessionProtos::Content::DELETE_AFTER_READ);
+    content.set_expirationtimer(static_cast<uint32_t>(
+            seconds > 0
+                            && (mode == static_cast<int>(config::expiration_mode::after_send)
+                                || mode == static_cast<int>(config::expiration_mode::after_read))
+                    ? seconds
+                    : 0));
+}
+
+static std::pair<int, int64_t> conversation_expiry(
+        sqlite::Connection& c, std::span<const std::byte, 33> session_id) {
+    auto row = c.prepared_maybe_get<int, int64_t>(
+            R"(
+        SELECT c.exp_mode, c.exp_timer FROM conversations c
+        JOIN accounts a ON a.id = c.dm
+        WHERE a.session_id = ?
+    )",
+            session_id);
+    if (!row)
+        return {0, 0};
+    return {std::get<0>(*row), std::get<1>(*row)};
+}
+
+std::mutex wire_expiry_mu;
+std::unordered_map<int64_t, std::pair<int, int64_t>> wire_expiry_by_id;
+
+void remember_wire_expiry(int64_t id, int mode, int64_t seconds) {
+    if (id <= 0 || mode == 0 || seconds <= 0)
+        return;
+    std::lock_guard<std::mutex> lock(wire_expiry_mu);
+    wire_expiry_by_id[id] = {mode, seconds};
+}
+
+void attach_wire_expiry(Message& message) {
+    std::lock_guard<std::mutex> lock(wire_expiry_mu);
+    auto found = wire_expiry_by_id.find(message.id);
+    if (found == wire_expiry_by_id.end())
+        return;
+    message.wire_expiry_mode = found->second.first;
+    message.wire_expiry_seconds = found->second.second;
+}
+
 static void attach_sender_profile(SessionProtos::DataMessage& data, const config::UserProfile& profile) {
     auto name = profile.get_name();
     if (!name || name->empty())
@@ -4222,6 +4272,7 @@ std::optional<Message> Client::_message(int64_t id) {
             id);
     if (found.empty())
         return std::nullopt;
+    attach_wire_expiry(found.front());
     return std::move(found.front());
 }
 
@@ -4309,6 +4360,11 @@ int64_t Client::_send_message(const ConversationId& id, const OutgoingMessage& m
     SessionProtos::Content content;
     auto* data = fill_outgoing_content(content, now, msgid, body);
     attach_sender_profile(*data, core.configs.user_profile());
+    {
+        auto c = core.database().conn();
+        auto [mode, seconds] = conversation_expiry(c, id.session_id());
+        attach_conversation_expiry(content, mode, seconds);
+    }
     if (reply)
         set_quote(*data, *reply);
 
@@ -4500,6 +4556,11 @@ int64_t Client::_send_message(
     SessionProtos::Content content;
     auto* data = fill_outgoing_content(content, now, msgid, body);
     attach_sender_profile(*data, core.configs.user_profile());
+    {
+        auto c = core.database().conn();
+        auto [mode, seconds] = conversation_expiry(c, id.session_id());
+        attach_conversation_expiry(content, mode, seconds);
+    }
 
     auto serialised = content.SerializeAsString();
     auto raw = std::span{reinterpret_cast<const std::byte*>(serialised.data()), serialised.size()};
@@ -5977,6 +6038,14 @@ void Client::_finish_attachment_send(int64_t client_id) {
         // showed the user and the copy we send disagreeing about which message they are.
         auto* data = fill_outgoing_content(content, from_epoch_ms(timestamp), msg_id, body);
         attach_sender_profile(*data, core.configs.user_profile());
+        int mode = 0;
+        int64_t seconds = 0;
+        if (auto exp = c.prepared_maybe_get<int, int64_t>(
+                    "SELECT exp_mode, exp_timer FROM conversations WHERE id = ?", convo_row)) {
+            mode = std::get<0>(*exp);
+            seconds = std::get<1>(*exp);
+        }
+        attach_conversation_expiry(content, mode, seconds);
 
         // Rebuilt from the row for the same reason as everything else here: what goes out has to be
         // reconstructible by whatever finds the message, not only by the call that started it.
@@ -6205,8 +6274,35 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
 
     // A message of nothing but files is an ordinary message here: what makes something not history
     // is having no content of either kind, which is what the callbacks above are.
-    if (data.body().empty() && data.attachments_size() == 0)
+    // An empty body that carries an expiration timer is the setting itself, including Off.
+    // It updates the conversation and is not stored as a line.
+    if (data.body().empty() && data.attachments_size() == 0) {
+        if (content.has_expirationtimer()) {
+            bool mine = is_me(msg.sender_session_id);
+            b33 who = msg.sender_session_id;
+            if (mine && data.has_synctarget()) {
+                if (auto parsed = parse_session_id(data.synctarget()))
+                    who = *parsed;
+            }
+            try {
+                auto cid = ConversationId::dm(who);
+                if (content.expirationtimer() == 0) {
+                    _set_expiry(cid, config::expiration_mode::none, std::chrono::seconds{0});
+                } else if (content.has_expirationtype()) {
+                    auto mode = config::expiration_mode::none;
+                    auto type = content.expirationtype();
+                    if (type == SessionProtos::Content::DELETE_AFTER_SEND)
+                        mode = config::expiration_mode::after_send;
+                    else if (type == SessionProtos::Content::DELETE_AFTER_READ)
+                        mode = config::expiration_mode::after_read;
+                    if (mode != config::expiration_mode::none)
+                        _set_expiry(cid, mode, std::chrono::seconds{content.expirationtimer()});
+                }
+            } catch (const std::exception&) {
+            }
+        }
         return;
+    }
 
     // A one-to-one message is stored on both participants' swarms, so our own sent messages come
     // back to us from our own swarm.  For those the sender is us, which says nothing about which
@@ -6408,6 +6504,23 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
                     c, sender, name, pic_url, pic_key, profile_stamp, ProfileSource::message);
 
         tx.commit();
+    }
+
+    if (inserted && content.has_expirationtimer()) {
+        if (content.expirationtimer() == 0) {
+            _set_expiry(convo_id, config::expiration_mode::none, std::chrono::seconds{0});
+        } else if (content.has_expirationtype()) {
+            auto mode = config::expiration_mode::none;
+            auto type = content.expirationtype();
+            if (type == SessionProtos::Content::DELETE_AFTER_SEND)
+                mode = config::expiration_mode::after_send;
+            else if (type == SessionProtos::Content::DELETE_AFTER_READ)
+                mode = config::expiration_mode::after_read;
+            if (mode != config::expiration_mode::none) {
+                remember_wire_expiry(client_id, static_cast<int>(type), content.expirationtimer());
+                _set_expiry(convo_id, mode, std::chrono::seconds{content.expirationtimer()});
+            }
+        }
     }
 
     if (contact_changed || renamed)

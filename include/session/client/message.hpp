@@ -214,6 +214,12 @@ struct Message {
     /// client needs to draw the gap where it was — and `hash`, which is what keeps it deleted.
     std::optional<Deletion> deleted;
 
+    /// Content.expirationType from the message that carried this row, when it had one.
+    /// 1 is delete-after-read, 2 is delete-after-send. 0 means the message did not say.
+    /// Not stored: a restart reads the conversation setting, which is what the config keeps.
+    int wire_expiry_mode = 0;
+    int64_t wire_expiry_seconds = 0;
+
     MessageCursor cursor() const { return {timestamp, id}; }
 };
 
