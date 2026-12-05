@@ -5,6 +5,7 @@
 #include <chrono>
 #include <nlohmann/json.hpp>
 #include <oxen/quic/gnutls_crypto.hpp>
+#include <oxen/quic/result.hpp>
 #include <session/crypto/ed25519.hpp>
 #include <session/crypto/x25519.hpp>
 #include <session/network/key_types.hpp>
@@ -97,6 +98,28 @@ class TestOnionRequestRouter {
         router->_rotate_path(path_id, category);
     }
 
+    static void set_pending_paths(
+            std::shared_ptr<OnionRequestRouter> router,
+            std::unordered_map<
+                    std::string,
+                    std::pair<
+                            std::vector<service_node>,
+                            std::optional<std::chrono::system_clock::time_point>>>
+                    pending) {
+        router->_pending_paths = std::move(pending);
+    }
+
+    static void on_edge_connectivity_response(
+            std::shared_ptr<OnionRequestRouter> router,
+            const std::string& path_id,
+            PathCategory category,
+            std::optional<std::string> initiating_req_id,
+            bool success,
+            std::optional<uint64_t> error_code) {
+        router->_on_edge_connectivity_response(
+                path_id, category, std::move(initiating_req_id), success, error_code);
+    }
+
     static void handle_transport_response(
             std::shared_ptr<OnionRequestRouter> router,
             std::string path_id,
@@ -161,6 +184,7 @@ namespace {
     class TestSnodePool : public SnodePool, public CallTracker {
       public:
         std::optional<std::vector<service_node>> mock_unused_nodes;
+        std::optional<std::vector<service_node>> mock_fallback_unused_nodes;
 
         TestSnodePool(
                 config::SnodePool config,
@@ -227,6 +251,17 @@ namespace {
                 return *mock_unused_nodes;
 
             return SnodePool::get_unused_nodes(count, exclude);
+        }
+
+        std::vector<service_node> get_unused_nodes_with_fallback(
+                size_t count, const std::vector<service_node>& exclude = {}) override {
+            if (check_should_ignore_and_log_call("get_unused_nodes_with_fallback"))
+                return {};
+
+            if (mock_fallback_unused_nodes)
+                return *mock_fallback_unused_nodes;
+
+            return SnodePool::get_unused_nodes_with_fallback(count, exclude);
         }
     };
 
@@ -1247,5 +1282,76 @@ TEST_CASE("Network", "[network][onion_request_router][rotate_path]") {
     auto replaced = rotate();
     REQUIRE_FALSE(replaced.empty());
     CHECK(replaced.front() == config.path_length);
+}
+
+TEST_CASE("Network", "[network][onion_request_router][strike_recovery]") {
+    auto key1 = "4cb76fdc6d32278e3f83dbf608360ecc6b65727934b85d2fb86862ff98c46ab7"sv;
+    auto key2 = "5ea34e72bb044654a6a23675690ef5ffaaf1656b02f93fb76655f9cbdbe89876"sv;
+    auto key3 = "e17a692033200ae41350df9709754edde7343e2cf2f23e88f993319e0720e5e5"sv;
+    auto n1 = test_node(key1, 20001);
+    auto n2 = test_node(key2, 20002);
+    auto n3 = test_node(key3, 20003);
+
+    auto loop = std::make_shared<oxen::quic::Loop>();
+    auto disk_loop = std::make_shared<oxen::quic::Loop>();
+    auto snode_pool = std::make_shared<TestSnodePool>(test_pool_config(), *loop, *disk_loop);
+    auto transport = std::make_shared<TestTransport>();
+    auto router = std::make_shared<OnionRequestRouter>(
+            test_router_config(), *loop, *disk_loop, snode_pool, transport);
+
+    SECTION("CONN_SEND_FAIL during edge verification does not strike the edge node") {
+        loop->call_get([&] {
+            snode_pool->reset_calls();
+            TestOnionRequestRouter::set_pending_paths(router, {{"P1", {{n1, n2, n3}, std::nullopt}}});
+            TestOnionRequestRouter::on_edge_connectivity_response(
+                    router,
+                    "P1",
+                    PathCategory::standard,
+                    "REQ1",
+                    false,
+                    oxen::quic::CONN_SEND_FAIL);
+        });
+        CHECK(snode_pool->node_strike_count(n1) == 0);
+    }
+
+    SECTION("Successful edge verification clears prior strikes on the edge node") {
+        snode_pool->SnodePool::record_node_failure(n1, true);
+        REQUIRE(snode_pool->node_struck_out(n1));
+
+        loop->call_get([&] {
+            TestOnionRequestRouter::set_pending_paths(router, {{"P2", {{n1, n2, n3}, std::nullopt}}});
+            TestOnionRequestRouter::on_edge_connectivity_response(
+                    router, "P2", PathCategory::standard, "REQ2", true, std::nullopt);
+        });
+        CHECK(snode_pool->node_strike_count(n1) == 0);
+        CHECK_FALSE(snode_pool->node_struck_out(n1));
+    }
+
+    SECTION("Path build falls back to struck nodes instead of deadlocking") {
+        // Strict `get_unused_nodes()` returns empty (all nodes struck out), refresh completes
+        // without replenishing unstruck nodes, and fallback supplies 3 nodes so path build runs.
+        snode_pool->mock_unused_nodes = std::vector<service_node>{};
+        snode_pool->mock_fallback_unused_nodes = std::vector<service_node>{n1, n2, n3};
+
+        std::optional<Result> result;
+        loop->call_get([&] {
+            snode_pool->reset_calls();
+            transport->reset_calls();
+
+            auto queue = std::make_shared<detail::TestRequestQueue>(*loop);
+            TestOnionRequestRouter::set_request_queues(router, {{PathCategory::standard, queue}});
+            queue->add(
+                    Request{"REQ3", n1, "retrieve", to_vector("{}"), RequestCategory::standard, 10s},
+                    record_into(result));
+            snode_pool->refresh_result = true;
+
+            TestOnionRequestRouter::build_path(router, PathCategory::standard, "REQ3");
+        });
+
+        CHECK(snode_pool->get_call_count("refresh_if_needed") == 1);
+        CHECK(snode_pool->get_call_count("get_unused_nodes_with_fallback") >= 1);
+        CHECK(transport->get_call_count("verify_connectivity") == 1);
+        CHECK_FALSE(result.has_value());  // Request stayed queued waiting on edge verify, not failed
+    }
 }
 }  // namespace session::network

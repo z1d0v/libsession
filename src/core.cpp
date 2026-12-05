@@ -231,6 +231,21 @@ void Core::set_retrieve_interval(std::chrono::milliseconds interval) {
     });
 }
 
+void Core::retrieve_now() {
+    _jq.call([this] { _start_receiving(); });
+}
+
+void Core::_finish_retrieve(bool tracked, bool succeeded) {
+    if (succeeded)
+        _completed_retrieves.fetch_add(1, std::memory_order_release);
+    if (tracked) {
+        int cur = _in_flight_retrieves.load(std::memory_order_acquire);
+        while (cur > 0 && !_in_flight_retrieves.compare_exchange_weak(
+                                  cur, cur - 1, std::memory_order_acq_rel)) {
+        }
+    }
+}
+
 // Order matters: the batch's results are handled in this order, so a namespace whose contents
 // another one's depend on has to come first.  The configs lead because a message arriving in the
 // same retrieve may be from a contact those configs are what tells us about; among themselves,
@@ -589,8 +604,9 @@ void Core::_start_receiving() {
         return;
     }
 
+    _in_flight_retrieves.fetch_add(1, std::memory_order_acq_rel);
     log::debug(cat, "Retrieving from swarm for {}", globals.session_id_hex());
-    _send_retrieve({RECEIVE_NAMESPACES.begin(), RECEIVE_NAMESPACES.end()}, 0, std::nullopt);
+    _send_retrieve({RECEIVE_NAMESPACES.begin(), RECEIVE_NAMESPACES.end()}, 0, std::nullopt, true);
 }
 
 void Core::fetch_user_profile(std::function<void(bool found)> done) {
@@ -764,14 +780,15 @@ void Core::_conclude_profile_fetch(ProfileFanOut& state) {
 void Core::_send_retrieve(
         std::vector<config::Namespace> namespaces,
         int round,
-        std::optional<network::service_node> node) {
+        std::optional<network::service_node> node,
+        bool tracked) {
     _swarm_request(
             globals.pubkey_x25519(),
             "batch",
             [this, namespaces](const network::service_node& n) {
                 return _build_retrieve_body(n, namespaces);
             },
-            [this, namespaces, round](SwarmResponse res) mutable {
+            [this, namespaces, round, tracked](SwarmResponse res) mutable {
                 if (!res.ok() || !res.body) {
                     log::warning(
                             cat,
@@ -779,6 +796,7 @@ void Core::_send_retrieve(
                             res.timeout ? "timed out"
                             : res.body  ? *res.body
                                         : "request failed");
+                    _finish_retrieve(tracked, false);
                     return;
                 }
 
@@ -788,7 +806,7 @@ void Core::_send_retrieve(
                 _swarm_node = res.node;
 
                 _handle_retrieve_response(
-                        res.node, std::move(namespaces), std::move(*res.body), round);
+                        res.node, std::move(namespaces), std::move(*res.body), round, tracked);
             },
             std::move(node));
 }
@@ -941,7 +959,8 @@ void Core::_handle_retrieve_response(
         network::service_node node,
         std::vector<config::Namespace> namespaces,
         std::string body,
-        int round) {
+        int round,
+        bool tracked) {
 
     const auto& sn_pubkey = node.remote_pubkey;
 
@@ -952,8 +971,10 @@ void Core::_handle_retrieve_response(
     try {
         auto json = nlohmann::json::parse(body);
         auto it = json.find("results");
-        if (it == json.end() || !it->is_array())
+        if (it == json.end() || !it->is_array()) {
+            _finish_retrieve(tracked, false);
             return;
+        }
 
         // One retrieve can carry several config namespaces, and each merge would otherwise dump on
         // its way out.  Nothing reads those intermediate states, so hold them until the whole
@@ -979,6 +1000,7 @@ void Core::_handle_retrieve_response(
         }
     } catch (const std::exception& e) {
         log::warning(cat, "Failed to parse retrieve response: {}", e.what());
+        _finish_retrieve(tracked, false);
         return;
     }
 
@@ -986,6 +1008,7 @@ void Core::_handle_retrieve_response(
     // which is exactly the state a subscription has to start from, or the gap between the last
     // retrieve and the subscription taking effect would be lost.
     if (unfinished.empty()) {
+        _finish_retrieve(tracked, true);
         _maybe_subscribe(node);
         return;
     }
@@ -997,6 +1020,7 @@ void Core::_handle_retrieve_response(
                 sn_pubkey.hex(),
                 RETRIEVE_MAX_ROUNDS,
                 unfinished.size());
+        _finish_retrieve(tracked, true);
         return;
     }
 
@@ -1004,7 +1028,7 @@ void Core::_handle_retrieve_response(
     // continuation has to go back to the same one.  If it has since become unusable the swarm
     // request falls back to choosing normally, and the round starts over from that member's
     // cursor rather than resuming from one it never issued.
-    _send_retrieve(std::move(unfinished), round + 1, std::move(node));
+    _send_retrieve(std::move(unfinished), round + 1, std::move(node), tracked);
 }
 
 std::optional<network::PathInfo> Core::current_swarm_path() const {

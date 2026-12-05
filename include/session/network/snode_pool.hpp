@@ -87,6 +87,10 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     // Records that a specific node has failed a request
     virtual void record_node_failure(const service_node& node, bool permanent = false);
     virtual void record_node_failure(const ed25519_pubkey& key, bool permanent = false);
+
+    // Clears any recorded strikes for a node after a successful interaction.
+    virtual void record_node_success(const service_node& node);
+    virtual void record_node_success(const ed25519_pubkey& key);
     uint16_t node_strike_count(const service_node& node);
     uint16_t node_strike_count(const ed25519_pubkey& key);
 
@@ -128,6 +132,12 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
             std::function<void(swarm::swarm_id_t, std::vector<service_node>)> callback);
 
     virtual std::vector<service_node> get_unused_nodes(
+            size_t count, const std::vector<service_node>& exclude = {});
+
+    // Like `get_unused_nodes`, but if fewer than `count` unstruck nodes are available, fills the
+    // remaining slots from struck nodes ordered by fewest active strikes and oldest most-recent
+    // strike (still respecting `exclude` and subnet diversity).
+    virtual std::vector<service_node> get_unused_nodes_with_fallback(
             size_t count, const std::vector<service_node>& exclude = {});
 
   private:
@@ -174,7 +184,13 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     // Counts a node's strikes that haven't expired yet.  `record_node_failure` only appends, so the
     // raw vector answers a different question - every strike the node has ever collected.
     size_t _active_strike_count(const ed25519_pubkey& key) const;
+    std::chrono::sys_seconds _latest_active_strike(const ed25519_pubkey& key) const;
     bool _node_struck_out(const ed25519_pubkey& key) const;
+    void _schedule_strikes_flush();
+    std::vector<service_node> _select_unused_nodes(
+            size_t count,
+            const std::vector<service_node>& exclude_nodes,
+            bool allow_struck_fallback);
 
     /// This pool's own jobs, rather than the loop's shared queue, so that ~SnodePool can take them
     /// away from the loop before anything is torn down: `stop()` waits out whatever is running and

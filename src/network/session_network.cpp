@@ -281,6 +281,8 @@ Network::Network(config::Config _conf) :
             cb(node, endpoint, body);
     };
     _transport->on_connection_established = [this](const ed25519_pubkey& node) {
+        if (_snode_pool)
+            _snode_pool->record_node_success(node);
         if (auto cb = on_connection_established)
             cb(node);
     };

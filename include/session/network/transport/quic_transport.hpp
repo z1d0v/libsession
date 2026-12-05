@@ -33,6 +33,8 @@ namespace config {
 /// Runs on a loop it does not own.  Its jobs, and the callbacks it hands to libquic, capture `this`
 /// bare: see _jq and ~QuicTransport for what makes that safe.
 class QuicTransport : public ITransport {
+    friend class TestQuicTransport;
+
   private:
     bool _suspended = false;
     config::QuicTransport _config;
@@ -80,6 +82,15 @@ class QuicTransport : public ITransport {
     // disconnected
     bool _has_attempted_reconnect = false;
 
+    // Distinct nodes whose QUIC handshakes timed out while no connection was active.  If
+    // connectivity is confirmed before reaching `OUTAGE_DETECTION_THRESHOLD`, these are reported
+    // as genuine per-node failures; if `OUTAGE_DETECTION_THRESHOLD` distinct nodes time out in a
+    // row with zero active connections, we treat it as a local network/UDP outage and suppress
+    // strike reporting until a connection succeeds.
+    static constexpr size_t OUTAGE_DETECTION_THRESHOLD = 3;
+    std::vector<ed25519_pubkey> _unconfirmed_handshake_timeouts;
+    bool _local_outage_detected = false;
+
     /// This transport's own jobs, rather than the loop's shared queue, so that ~QuicTransport can
     /// take them away from the loop before anything is torn down: `stop()` waits out whatever is
     /// running and cancels the rest.  That is what lets the jobs capture `this` bare.
@@ -89,6 +100,9 @@ class QuicTransport : public ITransport {
 
     void _recreate_endpoint();
     void _close_connections();
+    void _reset_outage_tracking();
+    void _on_connection_established(const ed25519_pubkey& pubkey);
+    void _handle_handshake_timeout(const ed25519_pubkey& pubkey);
     void _update_status(ConnectionStatus new_status);
     void _send_request_internal(Request request, network_response_callback_t callback);
     void _establish_connection(

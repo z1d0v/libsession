@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
+#include <fmt/format.h>
 #include <future>
+#include <oxen/quic/result.hpp>
 #include <session/network/session_network_types.hpp>
 #include <session/network/transport/quic_transport.hpp>
 #include <vector>
@@ -147,4 +149,79 @@ TEST_CASE("Network", "[network][quic_transport][resume]") {
     auto answer = error_code.get_future();
     REQUIRE(answer.wait_for(10s) == std::future_status::ready);
     CHECK(answer.get().has_value());
+}
+
+namespace session::network {
+class TestQuicTransport {
+  public:
+    static void simulate_handshake_timeout(QuicTransport& t, const ed25519_pubkey& key) {
+        t._jq.call_get([&] { t._handle_handshake_timeout(key); });
+    }
+
+    static void simulate_connection_established(QuicTransport& t, const ed25519_pubkey& key) {
+        t._jq.call_get([&] {
+            t._active_connection_ids.insert_or_assign(key.hex(), oxen::quic::ConnectionID{1});
+            t._on_connection_established(key);
+        });
+    }
+
+    static void clear_active_connections(QuicTransport& t) {
+        t._jq.call_get([&] { t._active_connection_ids.clear(); });
+    }
+};
+}  // namespace session::network
+
+TEST_CASE("Network", "[network][quic_transport][outage_detection]") {
+    auto key_n = [](uint8_t n) {
+        return ed25519_pubkey::from_hex(
+                fmt::format("{:02x}{}", n, std::string(62, 'b')));
+    };
+
+    auto loop = std::make_shared<oxen::quic::Loop>();
+    auto transport = make_transport(*loop);
+
+    std::vector<ed25519_pubkey> reported;
+    transport->set_node_failure_reporter([&reported](const ed25519_pubkey& k, bool) {
+        reported.push_back(k);
+    });
+
+    SECTION("Three distinct handshake timeouts with no active connections suppress strikes") {
+        TestQuicTransport::simulate_handshake_timeout(*transport, key_n(1));
+        TestQuicTransport::simulate_handshake_timeout(*transport, key_n(2));
+        CHECK(reported.empty());
+
+        // 3rd distinct timeout triggers local-outage mode and discards the buffered burst
+        TestQuicTransport::simulate_handshake_timeout(*transport, key_n(3));
+        TestQuicTransport::simulate_handshake_timeout(*transport, key_n(4));
+        TestQuicTransport::simulate_handshake_timeout(*transport, key_n(5));
+        CHECK(reported.empty());
+
+        // Reconnecting exits outage mode without retroactively striking outage-era nodes
+        TestQuicTransport::simulate_connection_established(*transport, key_n(6));
+        CHECK(reported.empty());
+
+        // Once an active connection exists, a genuine per-node timeout is reported immediately
+        TestQuicTransport::simulate_handshake_timeout(*transport, key_n(7));
+        REQUIRE(reported.size() == 1);
+        CHECK(reported[0] == key_n(7));
+    }
+
+    SECTION("Single bad node on cold start is reported once another node connects") {
+        TestQuicTransport::simulate_handshake_timeout(*transport, key_n(1));
+        // Retrying the same bad node does not count as multiple distinct nodes
+        TestQuicTransport::simulate_handshake_timeout(*transport, key_n(1));
+        TestQuicTransport::simulate_handshake_timeout(*transport, key_n(1));
+        CHECK(reported.empty());
+
+        // A healthy node connects, proving local UDP works -> flush strike for key_n(1)
+        TestQuicTransport::simulate_connection_established(*transport, key_n(2));
+        REQUIRE(reported.size() == 1);
+        CHECK(reported[0] == key_n(1));
+    }
+
+    SECTION("Node that timed out once before connecting is not struck on success") {
+        TestQuicTransport::simulate_handshake_timeout(*transport, key_n(1));
+        TestQuicTransport::simulate_connection_established(*transport, key_n(1));
+        CHECK(reported.empty());
+    }
 }

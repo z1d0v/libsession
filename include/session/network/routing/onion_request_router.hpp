@@ -226,7 +226,8 @@ class OnionRequestRouter : public IRouter, public std::enable_shared_from_this<O
             std::optional<std::string> original_path_id = std::nullopt,
             std::optional<service_node> specific_edge_node = std::nullopt,
             std::optional<std::chrono::system_clock::time_point> edge_node_first_connection_at =
-                    std::nullopt);
+                    std::nullopt,
+            bool allow_struck_fallback = false);
     void _on_edge_connectivity_response(
             const std::string& path_id,
             PathCategory category,

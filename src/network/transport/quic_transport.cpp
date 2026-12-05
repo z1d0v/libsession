@@ -1,5 +1,6 @@
 #include "session/network/transport/quic_transport.hpp"
 
+#include <algorithm>
 #include <oxen/log.hpp>
 #include <oxen/log/format.hpp>
 #include <oxen/quic/btstream.hpp>
@@ -105,6 +106,7 @@ void QuicTransport::resume(bool /*automatically_reconnect*/) {
                     describe(e));
         }
         _suspended = false;
+        _reset_outage_tracking();
         log::info(cat, "Resumed.");
     });
 }
@@ -194,6 +196,7 @@ void QuicTransport::_close_connections() {
     // relaunch
     _active_connection_ids.clear();
     _available_stream_ids.clear();
+    _reset_outage_tracking();
     _update_status(ConnectionStatus::disconnected);
 
     // Answered only now the transport is fully closed, so anything a callback asks of it fails
@@ -214,6 +217,69 @@ void QuicTransport::_close_connections() {
                                 : "QuickTransport closed its connections."));
 
     log::info(cat, "Closed all connections.");
+}
+
+void QuicTransport::_reset_outage_tracking() {
+    _unconfirmed_handshake_timeouts.clear();
+    _local_outage_detected = false;
+}
+
+void QuicTransport::_on_connection_established(const ed25519_pubkey& pubkey) {
+    if (_local_outage_detected) {
+        log::info(
+                cat,
+                "Connectivity restored after local network outage; resuming node strike "
+                "reporting.");
+        _local_outage_detected = false;
+        _unconfirmed_handshake_timeouts.clear();
+        return;
+    }
+
+    if (_unconfirmed_handshake_timeouts.empty())
+        return;
+
+    // A successful handshake proves local UDP egress works, so flush any buffered single-node
+    // handshake timeouts from before we had an active connection (excluding this node itself).
+    auto pending = std::exchange(_unconfirmed_handshake_timeouts, {});
+    if (_report_node_failure) {
+        for (const auto& failed_pubkey : pending) {
+            if (failed_pubkey != pubkey)
+                (*_report_node_failure)(failed_pubkey, false);
+        }
+    }
+}
+
+void QuicTransport::_handle_handshake_timeout(const ed25519_pubkey& pubkey) {
+    if (!_report_node_failure)
+        return;
+
+    // If we already have at least one active connection, local connectivity is proven and this
+    // timeout is evidence against the target node.
+    if (!_active_connection_ids.empty()) {
+        (*_report_node_failure)(pubkey, false);
+        return;
+    }
+
+    // With no active connections, a handshake timeout cannot distinguish a dead node from a local
+    // UDP/network outage. Buffer distinct timed-out nodes until either a connection succeeds
+    // (confirming local connectivity) or `OUTAGE_DETECTION_THRESHOLD` distinct nodes time out in a
+    // row (confirming a local outage).
+    if (_local_outage_detected)
+        return;
+
+    if (std::ranges::find(_unconfirmed_handshake_timeouts, pubkey) ==
+        _unconfirmed_handshake_timeouts.end())
+        _unconfirmed_handshake_timeouts.push_back(pubkey);
+
+    if (_unconfirmed_handshake_timeouts.size() >= OUTAGE_DETECTION_THRESHOLD) {
+        log::warning(
+                cat,
+                "Handshake timed out for {} consecutive distinct nodes with no active "
+                "connections; treating as local network outage and suppressing node strikes.",
+                _unconfirmed_handshake_timeouts.size());
+        _local_outage_detected = true;
+        _unconfirmed_handshake_timeouts.clear();
+    }
 }
 
 void QuicTransport::_update_status(ConnectionStatus new_status) {
@@ -401,6 +467,7 @@ void QuicTransport::_establish_connection(
                     auto requests_to_process = std::move(_pending_requests[address_pubkey_hex]);
                     _pending_requests.erase(address_pubkey_hex);
                     _active_connection_ids.insert_or_assign(address_pubkey_hex, conn_id);
+                    _on_connection_established(ed25519_pubkey::from_hex(address_pubkey_hex));
 
                     // We had a successful connection so update the status to connected
                     _update_status(ConnectionStatus::connected);
@@ -649,11 +716,10 @@ void QuicTransport::_fail_connection(
                 initiating_req_id,
                 address_pubkey_hex);
 
-        // If the connection failed with a handshake timeout then the node is
-        // unreachable, either due to a device network issue or because the node is down
-        // so report a failure to disincentivise use of the node in case it's not a network issue
-        if (_report_node_failure)
-            (*_report_node_failure)(ed25519_pubkey::from_hex(address_pubkey_hex), false);
+        // If the connection failed with a handshake timeout then the node is unreachable, either
+        // due to a device network issue or because the node is down; gate strike reporting on
+        // local connectivity so a local UDP outage cannot poison the snode pool.
+        _handle_handshake_timeout(ed25519_pubkey::from_hex(address_pubkey_hex));
     } else if (error_code == quic::CONN_SEND_FAIL) {
         log::warning(
                 cat,

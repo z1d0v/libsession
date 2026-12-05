@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <concepts>
 #include <memory>
 #include <oxen/quic/loop.hpp>
@@ -329,8 +330,11 @@ class Core {
     // noise.
     bool _receive_on_attach = true;
     quic::TimerID _retrieve_timer;
+    std::atomic<int> _in_flight_retrieves{0};
+    std::atomic<uint64_t> _completed_retrieves{0};
     void _remove_timer(quic::TimerID& timer);
     void _update_receiving();
+    void _finish_retrieve(bool tracked, bool succeeded);
 
     // What attaching a network and the retrieve timer both call: sends a retrieve, unless there is
     // no network or a subscription is already delivering.
@@ -408,7 +412,8 @@ class Core {
     void _send_retrieve(
             std::vector<config::Namespace> namespaces,
             int round,
-            std::optional<network::service_node> node);
+            std::optional<network::service_node> node,
+            bool tracked = false);
 
     // The batch of retrieves to send `node`, carrying that node's cursor for each namespace.
     std::vector<std::byte> _build_retrieve_body(
@@ -417,7 +422,8 @@ class Core {
             network::service_node node,
             std::vector<config::Namespace> namespaces,
             std::string body,
-            int round);
+            int round,
+            bool tracked = false);
 
     // Records where `node`'s next retrieve of `ns` resumes from.  The node is a parameter rather
     // than something read from the surroundings because the cursor is kept per (namespace, node):
@@ -702,6 +708,18 @@ class Core {
     /// incorrect (the swarm cursor only advances once a batch has been handled, and message
     /// handlers are already required to tolerate seeing a message twice).
     void set_retrieve_interval(std::chrono::milliseconds interval);
+
+    /// Triggers an immediate swarm retrieve (e.g. right after network reconnection or wake) unless
+    /// a push subscription is active.
+    void retrieve_now();
+
+    /// True while one or more swarm retrieves are in flight.
+    bool is_retrieving() const { return _in_flight_retrieves.load(std::memory_order_acquire) > 0; }
+
+    /// Monotonic counter incremented each time a swarm retrieve completes successfully.
+    uint64_t completed_retrieves() const {
+        return _completed_retrieves.load(std::memory_order_acquire);
+    }
 
     /// Fetches the account's own UserProfile config from the whole swarm at once, rather than
     /// waiting for the next retrieve to ask one member.

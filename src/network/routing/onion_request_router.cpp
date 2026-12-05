@@ -1191,7 +1191,8 @@ void OnionRequestRouter::_build_path(
         const std::vector<service_node>& nodes_to_exclude_,
         std::optional<std::string> original_path_id,
         std::optional<service_node> specific_edge_node,
-        std::optional<std::chrono::system_clock::time_point> edge_node_first_connection_at) {
+        std::optional<std::chrono::system_clock::time_point> edge_node_first_connection_at,
+        bool allow_struck_fallback) {
     if (_suspended) {
         log::info(cat, "Ignoring build_path call as network is suspended.");
         return;
@@ -1251,9 +1252,12 @@ void OnionRequestRouter::_build_path(
     }
 
     // Get enough nodes for the path (use the specified edge-node if provided)
-    auto path_nodes = snode_pool->get_unused_nodes(
-            (specific_edge_node.has_value() ? _config.path_length - 1 : _config.path_length),
-            nodes_to_exclude);
+    const size_t nodes_needed =
+            (specific_edge_node.has_value() ? _config.path_length - 1 : _config.path_length);
+    auto path_nodes =
+            (allow_struck_fallback
+                     ? snode_pool->get_unused_nodes_with_fallback(nodes_needed, nodes_to_exclude)
+                     : snode_pool->get_unused_nodes(nodes_needed, nodes_to_exclude));
 
     if (specific_edge_node)
         path_nodes.insert(path_nodes.begin(), *specific_edge_node);
@@ -1283,13 +1287,20 @@ void OnionRequestRouter::_build_path(
                     // back inline - so rebuilding without checking first recurses until the stack
                     // gives out
                     std::optional<std::string_view> cannot_build;
+                    bool use_struck_fallback = false;
                     if (!refreshed)
                         cannot_build = "the snode pool could not be refreshed";
-                    else if (auto pool = _snode_pool.lock();
-                             !pool ||
-                             pool->get_unused_nodes(_config.path_length, nodes_to_exclude).size() <
-                                     _config.path_length)
+                    else if (auto pool = _snode_pool.lock(); !pool)
                         cannot_build = "the snode pool has too few usable nodes";
+                    else if (pool->get_unused_nodes(_config.path_length, nodes_to_exclude).size() <
+                             _config.path_length) {
+                        if (pool->get_unused_nodes_with_fallback(
+                                        _config.path_length, nodes_to_exclude)
+                                    .size() >= _config.path_length)
+                            use_struck_fallback = true;
+                        else
+                            cannot_build = "the snode pool has too few usable nodes";
+                    }
 
                     if (cannot_build) {
                         log::error(
@@ -1329,9 +1340,17 @@ void OnionRequestRouter::_build_path(
 
                     log::info(
                             cat,
-                            "[Request {}]: SnodePool refresh complete, retrying path build.",
-                            initiating_req_id.value_or("internal"));
-                    _build_path(category, initiating_req_id, nodes_to_exclude);
+                            "[Request {}]: SnodePool refresh complete, retrying path build{}.",
+                            initiating_req_id.value_or("internal"),
+                            (use_struck_fallback ? " with struck-node fallback" : ""));
+                    _build_path(
+                            category,
+                            initiating_req_id,
+                            nodes_to_exclude,
+                            std::nullopt,
+                            std::nullopt,
+                            std::nullopt,
+                            use_struck_fallback);
                 });
         return;
     }
@@ -1404,8 +1423,11 @@ void OnionRequestRouter::_on_edge_connectivity_response(
                 path_id,
                 edge_node.remote_pubkey.short_string());
 
-        // The "handshake timeout" error already records a node failure, so don't record another
-        if (error_code && *error_code != quic::CONN_HANDSHAKE_TIMEOUT)
+        // The "handshake timeout" error is handled (with outage detection) by the transport, and
+        // `CONN_SEND_FAIL` means the local OS could not transmit a UDP packet (no route/interface)
+        // which is not evidence against the remote node.
+        if (error_code && *error_code != quic::CONN_HANDSHAKE_TIMEOUT &&
+            *error_code != quic::CONN_SEND_FAIL)
             if (auto snode_pool = _snode_pool.lock())
                 snode_pool->record_node_failure(edge_node);
 
@@ -1463,6 +1485,9 @@ void OnionRequestRouter::_on_edge_connectivity_response(
         });
         return;
     }
+
+    if (auto snode_pool = _snode_pool.lock())
+        snode_pool->record_node_success(edge_node);
 
     auto created_at = std::chrono::system_clock::now();
     auto edge_first_connected_at =

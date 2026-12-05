@@ -1053,3 +1053,107 @@ TEST_CASE("Network", "[network][suspend_refresh]") {
         CHECK(snode_pool->debug_refresh_id() == current);
     }
 }
+
+TEST_CASE("Network", "[network][strike_recovery]") {
+    session::network::config::SnodePool pool_config{
+            .cache_expiration = 2h,
+            .cache_min_lifetime = 2s,
+            .enforce_subnet_diversity = true,
+            .retry_delay = network::opt::retry_delay{50ms, 200ms},
+            .netid = opt::netid::Target::testnet,
+            .cache_min_size = 4,
+            .cache_node_strike_threshold = 3};
+
+    auto make_nodes = [](size_t count) {
+        std::vector<service_node> nodes;
+        for (size_t i = 0; i < count; ++i)
+            nodes.emplace_back(service_node{
+                    ed25519_pubkey::from_hex("{:02x}{}"_format(i + 1, std::string(62, 'a'))),
+                    oxen::quic::ipv4{"10.0.{}.1"_format(i + 1)},
+                    static_cast<uint16_t>(20000 + i),
+                    static_cast<uint16_t>(30000 + i),
+                    {2, 11, 0},
+                    0});
+        return nodes;
+    };
+
+    auto loop = std::make_shared<oxen::quic::Loop>();
+    auto disk_loop = std::make_shared<oxen::quic::Loop>();
+    auto snode_pool = std::make_shared<TestSnodePool>(pool_config, *loop, *disk_loop);
+    auto nodes = make_nodes(6);
+
+    SECTION("record_node_success clears strikes and restores selectability") {
+        snode_pool->reset_state_with_cache(nodes);
+        snode_pool->record_node_failure(nodes[0], true);
+        REQUIRE(snode_pool->node_struck_out(nodes[0]));
+        REQUIRE(snode_pool->get_unused_nodes(6).size() == 5);
+
+        snode_pool->record_node_success(nodes[0]);
+        CHECK(snode_pool->node_strike_count(nodes[0]) == 0);
+        CHECK_FALSE(snode_pool->node_struck_out(nodes[0]));
+        CHECK(snode_pool->get_unused_nodes(6).size() == 6);
+    }
+
+    SECTION("get_unused_nodes_with_fallback prefers unstruck nodes then fewest/oldest strikes") {
+        snode_pool->reset_state_with_cache(nodes);
+
+        // Strike out nodes 1..5 so only node 0 is unstruck; give node 1 older strikes and
+        // node 2 extra strikes so fallback ordering is deterministic.
+        snode_pool->record_node_failure(nodes[1], true);  // 3 strikes (older)
+        snode_pool->debug_age_strikes(2h);
+        snode_pool->record_node_failure(nodes[2], true);  // 3 strikes
+        snode_pool->record_node_failure(nodes[2]);        // 4 strikes (newer + more strikes)
+        for (size_t i = 3; i < nodes.size(); ++i) {
+            snode_pool->record_node_failure(nodes[i], true);
+            snode_pool->record_node_failure(nodes[i]);
+            snode_pool->record_node_failure(nodes[i]);  // 5 strikes
+        }
+
+        // Strict selection only returns the single unstruck node
+        auto strict = snode_pool->get_unused_nodes(3);
+        REQUIRE(strict.size() == 1);
+        CHECK(strict[0].remote_pubkey == nodes[0].remote_pubkey);
+
+        // Fallback fills to 3: unstruck node 0 first, then oldest/fewest-struck node 1, then node 2
+        auto fallback = snode_pool->get_unused_nodes_with_fallback(3);
+        REQUIRE(fallback.size() == 3);
+        CHECK(fallback[0].remote_pubkey == nodes[0].remote_pubkey);
+        CHECK(fallback[1].remote_pubkey == nodes[1].remote_pubkey);
+        CHECK(fallback[2].remote_pubkey == nodes[2].remote_pubkey);
+
+        // Exclusions are still respected even in fallback mode
+        auto excluded = snode_pool->get_unused_nodes_with_fallback(3, {nodes[0], nodes[1]});
+        REQUIRE(excluded.size() == 3);
+        for (const auto& n : excluded) {
+            CHECK(n.remote_pubkey != nodes[0].remote_pubkey);
+            CHECK(n.remote_pubkey != nodes[1].remote_pubkey);
+        }
+        CHECK(excluded[0].remote_pubkey == nodes[2].remote_pubkey);
+    }
+
+    SECTION("update_cache clears stale strikes when refreshed pool is strike-starved") {
+        snode_pool->reset_state_with_cache(nodes);
+        // Strike out 4 of 6 nodes, leaving only 2 unstruck (< cache_min_size = 4)
+        for (size_t i = 0; i < 4; ++i)
+            snode_pool->record_node_failure(nodes[i], true);
+        REQUIRE(snode_pool->get_unused_nodes(6).size() == 2);
+
+        // Refresh commits a fresh 6-node pool; stale strikes must be cleared so it is usable
+        snode_pool->update_cache(nodes);
+        CHECK(snode_pool->get_unused_nodes(6).size() == 6);
+        for (const auto& n : nodes)
+            CHECK(snode_pool->node_strike_count(n) == 0);
+    }
+
+    SECTION("update_cache preserves strikes when refreshed pool still has enough unstruck nodes") {
+        snode_pool->reset_state_with_cache(nodes);
+        // Strike out only 2 of 6 nodes, leaving 4 unstruck (>= cache_min_size = 4)
+        snode_pool->record_node_failure(nodes[0], true);
+        snode_pool->record_node_failure(nodes[1], true);
+
+        snode_pool->update_cache(nodes);
+        CHECK(snode_pool->node_struck_out(nodes[0]));
+        CHECK(snode_pool->node_struck_out(nodes[1]));
+        CHECK(snode_pool->get_unused_nodes(6).size() == 4);
+    }
+}

@@ -914,6 +914,37 @@ void SnodePool::_update_cache(std::string refresh_id, std::vector<service_node> 
         _all_swarms = swarm::generate_swarms(_snode_cache);
         _swarm_cache.clear();
 
+        // If a fresh snode list from the network still has fewer than `cache_min_size` unstruck
+        // nodes, the persisted strikes were accumulated during a connectivity issue rather than
+        // reflecting dead nodes. Clear them so the refreshed pool is actually usable instead of
+        // immediately re-triggering another refresh loop.
+        if (!_snode_strikes.empty() && _config.cache_min_size > 0 &&
+            _snode_cache.size() >= _config.cache_min_size) {
+            size_t usable_nodes_count = 0;
+            for (const auto& node : _snode_cache) {
+                if (!_node_struck_out(node.remote_pubkey)) {
+                    if (++usable_nodes_count >= _config.cache_min_size)
+                        break;
+                }
+            }
+
+            if (usable_nodes_count < _config.cache_min_size) {
+                log::warning(
+                        cat,
+                        "[Request {}] Refreshed snode cache has only {}/{} unstruck nodes "
+                        "(need {}); clearing stale node strikes.",
+                        refresh_id,
+                        usable_nodes_count,
+                        _snode_cache.size(),
+                        _config.cache_min_size);
+                _snode_strikes.clear();
+                _strikes_flush_scheduled = false;
+                _disk_loop.call([path = _strikes_file_path] {
+                    SnodePool::_perform_strikes_write(path, {});
+                });
+            }
+        }
+
         // The pool these redirects were correcting has been replaced, so they have outlived what
         // they were for.  Keeping them would let one node's claim outlast the ground truth that
         // would have overruled it.
@@ -1039,12 +1070,46 @@ size_t SnodePool::_active_strike_count(const ed25519_pubkey& key) const {
     return std::ranges::count_if(it->second, [threshold](auto t) { return t > threshold; });
 }
 
+std::chrono::sys_seconds SnodePool::_latest_active_strike(const ed25519_pubkey& key) const {
+    auto it = _snode_strikes.find(key);
+
+    if (it == _snode_strikes.end())
+        return std::chrono::sys_seconds::min();
+
+    auto threshold = clock_now_s() - STRIKE_EXPIRY;
+    auto latest = std::chrono::sys_seconds::min();
+
+    for (auto t : it->second)
+        if (t > threshold && t > latest)
+            latest = t;
+
+    return latest;
+}
+
 bool SnodePool::_node_struck_out(const ed25519_pubkey& key) const {
     auto strikes = _active_strike_count(key);
 
     // The `strikes > 0` is what keeps a threshold of 0 meaning "drop a node on its first strike";
     // comparing straight against 0 also drops every node that has never failed at all
     return (strikes > 0 && strikes >= _config.cache_node_strike_threshold);
+}
+
+void SnodePool::_schedule_strikes_flush() {
+    // Throttle persisting the strikes to disk to at most every X minutes
+    if (!_strikes_flush_scheduled && !_suspended) {
+        _strikes_flush_scheduled = true;
+
+        _jq.call_later(SAVE_THROTTLE, [this] {
+            _strikes_flush_scheduled = false;
+
+            if (_suspended)
+                return;
+
+            _disk_loop.call([path = _strikes_file_path, strikes = _snode_strikes] {
+                SnodePool::_perform_strikes_write(path, strikes);
+            });
+        });
+    }
 }
 
 void SnodePool::record_node_failure(const service_node& node, bool permanent) {
@@ -1065,22 +1130,23 @@ void SnodePool::record_node_failure(const ed25519_pubkey& key, bool permanent) {
             stamps.push_back(now);
 
         log::trace(cat, "Recorded strike for node {}, total: {}", key.hex(), stamps.size());
+        _schedule_strikes_flush();
+    });
+}
 
-        // Throttle persisting the strikes to disk to at most every X minutes
-        if (!_strikes_flush_scheduled && !_suspended) {
-            _strikes_flush_scheduled = true;
+void SnodePool::record_node_success(const service_node& node) {
+    record_node_success(node.remote_pubkey);
+}
 
-            _jq.call_later(SAVE_THROTTLE, [this] {
-                _strikes_flush_scheduled = false;
+void SnodePool::record_node_success(const ed25519_pubkey& key) {
+    _jq.call([this, key] {
+        auto it = _snode_strikes.find(key);
+        if (it == _snode_strikes.end())
+            return;
 
-                if (_suspended)
-                    return;
-
-                _disk_loop.call([path = _strikes_file_path, strikes = _snode_strikes] {
-                    SnodePool::_perform_strikes_write(path, strikes);
-                });
-            });
-        }
+        _snode_strikes.erase(it);
+        log::trace(cat, "Cleared strikes for node {} after successful connection.", key.hex());
+        _schedule_strikes_flush();
     });
 }
 
@@ -1338,12 +1404,26 @@ bool SnodePool::record_swarm_redirect(
 
 std::vector<service_node> SnodePool::get_unused_nodes(
         size_t count, const std::vector<service_node>& exclude_nodes) {
-    // Kick of a cache refresh in the background if needed (call_soon to ensure it is scheduled
-    // after whatever called `get_unused_nodes` which may be something trying to make it's own
-    // request that we would want to run first)
-    _jq.call_soon([this, exclude_nodes] { refresh_if_needed(exclude_nodes); });
+    return _select_unused_nodes(count, exclude_nodes, false);
+}
 
-    return _jq.call_get([this, count, exclude_nodes] {
+std::vector<service_node> SnodePool::get_unused_nodes_with_fallback(
+        size_t count, const std::vector<service_node>& exclude_nodes) {
+    return _select_unused_nodes(count, exclude_nodes, true);
+}
+
+std::vector<service_node> SnodePool::_select_unused_nodes(
+        size_t count,
+        const std::vector<service_node>& exclude_nodes,
+        bool allow_struck_fallback) {
+    // Kick off a cache refresh in the background if needed (call_soon to ensure it is scheduled
+    // after whatever called `get_unused_nodes` which may be something trying to make its own
+    // request that we would want to run first). Skip in fallback mode since callers invoke
+    // fallback after a refresh attempt has already completed.
+    if (!allow_struck_fallback)
+        _jq.call_soon([this, exclude_nodes] { refresh_if_needed(exclude_nodes); });
+
+    return _jq.call_get([this, count, exclude_nodes, allow_struck_fallback] {
         if (_snode_cache.empty()) {
             log::warning(cat, "Cannot get unused nodes: snode cache is empty.");
             return std::vector<service_node>{};
@@ -1365,6 +1445,7 @@ std::vector<service_node> SnodePool::get_unused_nodes(
 
         // Pick a random starting index to start checking for unused nodes
         size_t start_index = random::get_uniform_distribution<size_t>(0, _snode_cache.size() - 1);
+        std::vector<const service_node*> struck_candidates;
 
         for (size_t i = 0; i < _snode_cache.size(); ++i) {
             if (result.size() >= count)
@@ -1377,9 +1458,12 @@ std::vector<service_node> SnodePool::get_unused_nodes(
             if (exclusion_keys.count(node.remote_pubkey))
                 continue;
 
-            // Skip nodes with too many failures
-            if (_node_struck_out(node.remote_pubkey))
+            // Skip nodes with too many failures (collect as fallback candidates if requested)
+            if (_node_struck_out(node.remote_pubkey)) {
+                if (allow_struck_fallback)
+                    struck_candidates.push_back(&node);
                 continue;
+            }
 
             // Skip nodes whos IP addresses are in the exclusion list
             if (_config.enforce_subnet_diversity) {
@@ -1392,6 +1476,43 @@ std::vector<service_node> SnodePool::get_unused_nodes(
 
             if (_config.enforce_subnet_diversity)
                 used_subnets.insert(node.ip.to_base(24));
+        }
+
+        if (result.size() < count && allow_struck_fallback && !struck_candidates.empty()) {
+            std::ranges::shuffle(struck_candidates, csrng);
+            std::ranges::stable_sort(
+                    struck_candidates, [this](const service_node* a, const service_node* b) {
+                        auto a_count = _active_strike_count(a->remote_pubkey);
+                        auto b_count = _active_strike_count(b->remote_pubkey);
+                        if (a_count != b_count)
+                            return a_count < b_count;
+                        return _latest_active_strike(a->remote_pubkey) <
+                               _latest_active_strike(b->remote_pubkey);
+                    });
+
+            size_t fallback_added = 0;
+            for (const auto* node : struck_candidates) {
+                if (result.size() >= count)
+                    break;
+
+                if (_config.enforce_subnet_diversity) {
+                    auto subnet = node->ip.to_base(24);
+                    if (used_subnets.count(subnet))
+                        continue;
+                    used_subnets.insert(subnet);
+                }
+
+                result.push_back(*node);
+                fallback_added++;
+            }
+
+            if (fallback_added > 0)
+                log::warning(
+                        cat,
+                        "Fell back to {} struck node(s) to provide {}/{} unused nodes.",
+                        fallback_added,
+                        result.size(),
+                        count);
         }
 
         if (result.size() < count)
