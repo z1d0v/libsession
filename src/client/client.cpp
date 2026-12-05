@@ -2818,6 +2818,160 @@ bool Client::_delete_message_everywhere(int64_t message_id) {
     return true;
 }
 
+void Client::_on_reaction_received(
+        const ConversationId& convo_id,
+        std::span<const std::byte, 33> sender,
+        const SessionProtos::DataMessage_Reaction& reaction,
+        sys_ms ts) {
+    if (!reaction.has_author() || !reaction.has_msgtimestamp() || !reaction.has_emoji()
+        || !reaction.has_action())
+        return;
+    const std::string& emoji = reaction.emoji();
+    if (emoji.empty() || emoji.size() > 64)
+        return;
+    auto target_author = parse_session_id(reaction.author());
+    if (!target_author || (*target_author)[0] != std::byte{0x05})
+        return;
+
+    const bool removed = (reaction.action() == SessionProtos::DataMessage_Reaction_Action_REMOVE);
+    const int64_t target_ts = static_cast<int64_t>(reaction.msgtimestamp());
+    const std::optional<int64_t> target_msgid =
+            reaction.has_msgid() ? std::optional<int64_t>{reaction.msgid()} : std::nullopt;
+
+    std::optional<int64_t> target_message_id;
+    {
+        auto c = core.database().conn();
+        if (!is_me(sender) && c.prepared_get<int64_t>(
+                                      R"(
+            SELECT count(*) FROM contacts ct JOIN accounts a ON a.id = ct.account
+            WHERE a.session_id = ? AND ct.blocked
+        )",
+                                      sender) > 0)
+            return;
+
+        auto convo = find_conversation(c, convo_id);
+        if (!convo)
+            return;
+
+        if (auto author_row = c.prepared_maybe_get<int64_t>(
+                    "SELECT id FROM accounts WHERE session_id = ?", *target_author)) {
+            if (target_msgid) {
+                target_message_id = c.prepared_maybe_get<int64_t>(
+                        R"(
+                    SELECT id FROM messages
+                     WHERE conversation = ?1 AND sender = ?2 AND timestamp = ?3
+                       AND (msgid IS NULL OR msgid = ?4)
+                     LIMIT 1
+                )",
+                        *convo,
+                        *author_row,
+                        target_ts,
+                        *target_msgid);
+            } else {
+                target_message_id = c.prepared_maybe_get<int64_t>(
+                        R"(
+                    SELECT id FROM messages
+                     WHERE conversation = ?1 AND sender = ?2 AND timestamp = ?3
+                     LIMIT 1
+                )",
+                        *convo,
+                        *author_row,
+                        target_ts);
+            }
+        }
+    }
+
+    b33 reactor{};
+    std::ranges::copy(sender, reactor.begin());
+    ReactionEvent ev{
+            .conversation = convo_id,
+            .reactor = reactor,
+            .target_author = *target_author,
+            .target_timestamp = target_ts,
+            .target_msgid = target_msgid,
+            .target_message_id = target_message_id,
+            .emoji = emoji,
+            .removed = removed,
+            .timestamp = ts,
+    };
+    _emit([ev = std::move(ev)](const callbacks& cbs) mutable {
+        if (cbs.reaction_received)
+            cbs.reaction_received(std::move(ev));
+    });
+}
+
+std::optional<ReactionEvent> Client::_send_reaction(
+        const ConversationId& id, int64_t message_id, std::string_view emoji, bool remove) {
+    if (emoji.empty() || emoji.size() > 64)
+        return std::nullopt;
+
+    b33 target_author{};
+    int64_t target_ts = 0;
+    std::optional<int64_t> target_msgid;
+    {
+        auto c = core.database().conn();
+        auto convo = find_conversation(c, id);
+        if (!convo)
+            return std::nullopt;
+
+        auto row = c.prepared_maybe_get<sqlite::blob_guts<b33>, int64_t, std::optional<int64_t>>(
+                R"(
+            SELECT a.session_id, m.timestamp, m.msgid
+            FROM messages m
+            JOIN accounts a ON a.id = m.sender
+            WHERE m.id = ?1 AND m.conversation = ?2 AND m.deleted IS NULL
+        )",
+                message_id,
+                *convo);
+        if (!row)
+            return std::nullopt;
+
+        auto [author_sid, ts, mid] = *row;
+        target_author = author_sid;
+        target_ts = ts;
+        target_msgid = mid;
+    }
+
+    const int64_t now_ms = epoch_ms(clock_now_ms());
+    const auto stamp = from_epoch_ms(now_ms);
+    if (core.network()) {
+        SessionProtos::Content content;
+        content.set_sigtimestamp(static_cast<uint64_t>(now_ms));
+        auto* data = content.mutable_datamessage();
+        data->set_timestamp(static_cast<uint64_t>(now_ms));
+        auto* r = data->mutable_reaction();
+        r->set_msgtimestamp(static_cast<uint64_t>(target_ts));
+        r->set_author(oxenc::to_hex(target_author));
+        r->set_emoji(std::string{emoji});
+        r->set_action(
+                remove ? SessionProtos::DataMessage_Reaction_Action_REMOVE
+                       : SessionProtos::DataMessage_Reaction_Action_REACT);
+        if (target_msgid)
+            r->set_msgid(*target_msgid);
+
+        auto peer = id.session_id();
+        if (!is_me(peer)) {
+            _quiet_sends.insert(core.send_dm(peer, content, stamp));
+            data->set_synctarget(oxenc::to_hex(peer));
+        }
+        _quiet_sends.insert(core.send_dm(core.globals.session_id(), content, stamp));
+    }
+
+    b33 reactor{};
+    std::ranges::copy(core.globals.session_id(), reactor.begin());
+    return ReactionEvent{
+            .conversation = id,
+            .reactor = reactor,
+            .target_author = target_author,
+            .target_timestamp = target_ts,
+            .target_msgid = target_msgid,
+            .target_message_id = message_id,
+            .emoji = std::string{emoji},
+            .removed = remove,
+            .timestamp = stamp,
+    };
+}
+
 // Whether an attachment of this kind is one `mode` fetches without being asked.  Shared with the
 // upload path, which keeps a copy of what we send under the same rule, so one file draws the same
 // way in a transcript whichever direction it went.
@@ -6562,13 +6716,37 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
     }
     const auto& data = content.datamessage();
 
+    if (data.has_reaction()) {
+        bool outgoing = is_me(msg.sender_session_id);
+        b33 convo_with = msg.sender_session_id;
+        if (outgoing && data.has_synctarget()) {
+            auto parsed = parse_session_id(data.synctarget());
+            if (!parsed) {
+                log::warning(
+                        cat,
+                        "Dropping reaction {}: syncTarget is not a session ID: {}",
+                        msg.hash,
+                        data.synctarget());
+                return;
+            }
+            convo_with = *parsed;
+        }
+        if (convo_with[0] != std::byte{0x05})
+            return;
+        auto ts = content.has_sigtimestamp()
+                ? from_epoch_ms(static_cast<int64_t>(content.sigtimestamp()))
+                : msg.timestamp;
+        _on_reaction_received(
+                ConversationId::dm(convo_with), msg.sender_session_id, data.reaction(), ts);
+        return;
+    }
+
     // A message of nothing but files is an ordinary message here: what makes something not history
     // is having no content of either kind, which is what the callbacks above are.
     // An empty body that carries an expiration timer is the setting itself, including Off.
     // It updates the conversation and is not stored as a line.
     if (data.body().empty() && data.attachments_size() == 0) {
-        const bool named = data.has_reaction() || data.has_opengroupinvitation()
-                || data.has_groupupdatemessage();
+        const bool named = data.has_opengroupinvitation() || data.has_groupupdatemessage();
         if (!named && content.has_expirationtimer()) {
             bool mine = is_me(msg.sender_session_id);
             b33 who = msg.sender_session_id;

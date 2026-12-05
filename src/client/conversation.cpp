@@ -165,6 +165,25 @@ int64_t Conversation::send_message(OutgoingMessage msg, upload_progress on_uploa
     return _client->call_get([&] { return _client->_send_message(id, msg, std::move(on_upload)); });
 }
 
+void Conversation::react(
+        int64_t message_id,
+        std::string emoji,
+        bool remove,
+        result_function<std::optional<ReactionEvent>> cb) {
+    _client->_require_dm("react", id);
+    _client->_async(
+            [c = _client, id = id, message_id, emoji = std::move(emoji), remove] {
+                return c->_send_reaction(id, message_id, emoji, remove);
+            },
+            std::move(cb));
+}
+std::optional<ReactionEvent> Conversation::react(
+        int64_t message_id, std::string emoji, bool remove, await_t) {
+    _client->_require_dm("react", id);
+    return _client->call_get(
+            [&] { return _client->_send_reaction(id, message_id, emoji, remove); });
+}
+
 // -- Destroying ---------------------------------------------------------------------------------
 
 void Conversation::clear_messages(result_function<> cb) {

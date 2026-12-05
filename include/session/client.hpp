@@ -64,6 +64,7 @@
 namespace SessionProtos {
 class Content;
 class DataExtractionNotification;
+class DataMessage_Reaction;
 class UnsendRequest;
 }  // namespace SessionProtos
 
@@ -845,6 +846,11 @@ class Client {
     // hold, and deletes it.
     void _on_unsend_request(
             std::span<const std::byte, 33> sender, const SessionProtos::UnsendRequest& req);
+    void _on_reaction_received(
+            const ConversationId& convo_id,
+            std::span<const std::byte, 33> sender,
+            const SessionProtos::DataMessage_Reaction& reaction,
+            sys_ms ts);
 
     // A transfer's progress before anything identifies which attachment it is: bytes so far and
     // expected, and on the last report, how it ended.
@@ -1221,6 +1227,11 @@ class Client {
             const ConversationId& id,
             const OutgoingMessage& msg,
             Conversation::upload_progress on_upload);
+    std::optional<ReactionEvent> _send_reaction(
+            const ConversationId& id,
+            int64_t message_id,
+            std::string_view emoji,
+            bool remove);
 
     // A send's upload handler as the chain below carries it: made once where the send or retry
     // begins, then shared by every lambda that reports, so a report copies a pointer rather than

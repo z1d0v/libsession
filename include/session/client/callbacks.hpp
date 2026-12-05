@@ -143,6 +143,9 @@ struct callbacks {
 
     /// Incoming read receipt from a DM contact naming the message timestamps they read.
     std::function<void(ConversationId&&, std::vector<sys_ms>&& timestamps)> read_receipt;
+
+    /// Incoming DM emoji reaction (storage is owned by the application).
+    std::function<void(ReactionEvent&&)> reaction_received;
 };
 
 }  // namespace session::client

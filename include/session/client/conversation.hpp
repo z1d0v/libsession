@@ -18,6 +18,19 @@ namespace session::client {
 
 class Client;
 
+/// Wire-level DM emoji reaction event (storage is left to the application).
+struct ReactionEvent {
+    ConversationId conversation;
+    b33 reactor;
+    b33 target_author;
+    int64_t target_timestamp;
+    std::optional<int64_t> target_msgid;
+    std::optional<int64_t> target_message_id;
+    std::string emoji;
+    bool removed;
+    sys_ms timestamp;
+};
+
 /// Enough of the most recent message to draw a conversation-list row, without reading the message.
 ///
 /// A summary rather than the message itself, because a list row is not a message view: it wants a
@@ -365,6 +378,17 @@ class Conversation {
     int64_t send_message(OutgoingMessage msg, upload_progress on_upload, await_t);
     int64_t send_message(OutgoingMessage msg, await_t);
 
+    /// Sends or removes a Protocol v1 emoji reaction on a DM message without touching the schema.
+    /// Returns the wire event that was sent, or std::nullopt if the message was not found or emoji
+    /// is invalid.
+    void react(
+            int64_t message_id,
+            std::string emoji,
+            bool remove,
+            result_function<std::optional<ReactionEvent>> cb);
+    std::optional<ReactionEvent> react(
+            int64_t message_id, std::string emoji, bool remove, await_t);
+
     // -- Destroying ---------------------------------------------------------------------------
     //
     // Named for what a user is choosing rather than for what happens underneath — "delete
@@ -580,6 +604,7 @@ class AnyConversation {
     SESSION_CONVO_FORWARD(set_expiry)
     SESSION_CONVO_FORWARD(set_auto_download)
     SESSION_CONVO_FORWARD(send_message)
+    SESSION_CONVO_FORWARD(react)
     SESSION_CONVO_FORWARD(clear_messages)
     SESSION_CONVO_FORWARD(delete_conversation)
     SESSION_CONVO_FORWARD(purge_deleted)
