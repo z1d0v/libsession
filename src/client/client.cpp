@@ -3310,20 +3310,17 @@ void Client::_reconcile_contacts() {
             // Existence here *is* being a contact, so this is an upsert rather than an update: the
             // row appearing is the fact being recorded.
             //
-            // Approval only ever goes up, in either direction, because neither has a reverse: what
-            // sets it is a message having been sent, and no later config can make that not have
-            // happened.  Copying the value verbatim would let an un-approval reach us -- other
-            // clients clear both flags on their way to deleting a contact, and a device that merged
-            // the clearing but not the deletion would otherwise file the conversation back under
-            // message requests.
+            // Desktop clears both approval flags when a contact is forgotten, and the nickname
+            // with them. Copying the values is what lets that reset reach the other devices, so
+            // the next message arrives as a request.
             bool new_contact =
                     c.prepared_exec(
                             R"(
 INSERT INTO contacts (account, nickname, approved, approved_me, blocked) VALUES (?1, ?2, ?3, ?4, ?5)
 ON CONFLICT (account) DO UPDATE
-    SET nickname = ?2, approved = max(approved, ?3), approved_me = max(approved_me, ?4), blocked = ?5
+    SET nickname = ?2, approved = ?3, approved_me = ?4, blocked = ?5
 WHERE (nickname, approved, approved_me, blocked)
-   IS NOT (?2, max(approved, ?3), max(approved_me, ?4), ?5)
+   IS NOT (?2, ?3, ?4, ?5)
 )",
                             account,
                             entry.nickname.empty() ? std::optional<std::string>{}
@@ -3392,12 +3389,22 @@ WHERE id = ?1
         // The account row stays: we may have seen them in a group or community, and their profile
         // is needed to render that.  What is deleted is the relationship, not the person.
         //
-        // Safe because the outward sweep runs first (see _reconcile_all): a contact of ours the
-        // config has never heard of gets published rather than reaching here.
+        // A pending request is a local row the contacts config has not heard of. Publishing
+        // it is held until a merge has been read, so the merge that follows another contact's
+        // accept does not name it. That absence is not a deletion. A decline is a negative
+        // priority, a block is the blocked flag, and an accepted contact is approved: those
+        // still leave when the entry is gone.
+        std::set<b33> pending;
+        for (auto sid : c.prepared_results<sqlite::blob_guts<b33>>(
+                     R"(SELECT a.session_id FROM contacts ct
+                        JOIN accounts a ON a.id = ct.account
+                        JOIN conversations cv ON cv.dm = a.id
+                        WHERE ct.approved = 0 AND ct.blocked = 0 AND cv.priority >= 0)"))
+            pending.insert(sid);
         std::vector<ConversationId> doomed;
         for (auto sid : c.prepared_results<sqlite::blob_guts<b33>>(
                      "SELECT a.session_id FROM contacts ct JOIN accounts a ON a.id = ct.account"))
-            if (!in_config.count(sid))
+            if (!in_config.count(sid) && !pending.count(sid))
                 doomed.push_back(ConversationId::dm(sid));
 
         for (const auto& id : doomed) {
@@ -6348,6 +6355,82 @@ static std::vector<std::string> store_incoming_attachments(
     return urls;
 }
 
+void Client::_on_message_request_response(
+        core::ReceivedMessage&& msg, const SessionProtos::Content& content) {
+    const auto& response = content.messagerequestresponse();
+    // Desktop drops a response that does not approve.
+    if (!response.isapproved())
+        return;
+    // Our own copy of the response we sent. Accepting already recorded our approval.
+    if (is_me(msg.sender_session_id))
+        return;
+    if (msg.sender_session_id[0] != std::byte{0x05})
+        return;
+
+    auto c = core.database().conn();
+    if (c.prepared_get<int64_t>(
+                R"(
+        SELECT count(*) FROM contacts ct JOIN accounts a ON a.id = ct.account
+        WHERE a.session_id = ? AND ct.blocked
+    )",
+                msg.sender_session_id) > 0)
+        return;
+
+    auto convo_id = ConversationId::dm(msg.sender_session_id);
+    // An approving response from an account we never contacted does not open a conversation.
+    if (!find_conversation(c, convo_id))
+        return;
+    auto ts = content.has_sigtimestamp()
+                    ? from_epoch_ms(static_cast<int64_t>(content.sigtimestamp()))
+                    : msg.timestamp;
+
+    std::optional<std::string_view> name;
+    if (response.has_profile() && response.profile().has_displayname() &&
+        !response.profile().displayname().empty())
+        name = response.profile().displayname();
+
+    // The picture and its key travel together, the same rule as a data message.
+    std::optional<std::string_view> pic_url;
+    std::optional<std::span<const std::byte>> pic_key;
+    if (response.has_profile() && response.profile().has_profilepicture() &&
+        !response.profile().profilepicture().empty() && response.has_profilekey() &&
+        response.profilekey().size() == 32) {
+        pic_url = response.profile().profilepicture();
+        pic_key = std::as_bytes(std::span{response.profilekey()});
+    }
+
+    std::chrono::sys_seconds profile_stamp{};
+    if (response.has_profile() && response.profile().has_lastupdateseconds())
+        profile_stamp = from_epoch_s(static_cast<int64_t>(response.profile().lastupdateseconds()));
+
+    bool created = false, contact_changed = false, renamed = false;
+    {
+        auto tx = c.begin_immediate();
+        auto convo = ensure_conversation(c, convo_id, ts);
+        created = convo.created;
+        auto with = account_id(c, msg.sender_session_id);
+        // Receiving an acceptance is not us approving them.
+        contact_changed = ensure_contact(c, with, false);
+        contact_changed = c.prepared_exec(
+                                  "UPDATE contacts SET approved_me = 1"
+                                  " WHERE account = ? AND NOT approved_me",
+                                  with) > 0
+                || contact_changed;
+        if (response.has_profile() &&
+            profile_stamp >= from_epoch_s(c.prepared_get<int64_t>(
+                                     "SELECT profile_updated FROM accounts WHERE id = ?", with)))
+            renamed = _update_profile(
+                    c, with, name, pic_url, pic_key, profile_stamp, ProfileSource::message);
+        tx.commit();
+    }
+
+    if (contact_changed || renamed)
+        _sync_contact(convo_id);
+    if (created)
+        _emit_conversation_added(convo_id);
+    _touch(convo_id);
+}
+
 void Client::_on_message_received(core::ReceivedMessage&& msg) {
     SessionProtos::Content content;
     if (!content.ParseFromArray(msg.content.data(), static_cast<int>(msg.content.size()))) {
@@ -6373,6 +6456,13 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
     // away rather than adding anything -- so it is handled here and goes no further.
     if (content.has_unsendrequest()) {
         _on_unsend_request(msg.sender_session_id, content.unsendrequest());
+        return;
+    }
+
+    // A message request response is not a data message. Desktop records that they approved us
+    // and keeps their profile; it does not become a line of history and it is not a delete.
+    if (content.has_messagerequestresponse()) {
+        _on_message_request_response(std::move(msg), content);
         return;
     }
 
@@ -6692,10 +6782,147 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
         _emit_lists_replaced();
 }
 
+// A table created before attempts existed gains the column. Adding it twice is an error.
+template <typename Conn>
+static void ensure_request_response_table(Conn& c) {
+    c.prepared_exec(
+            R"(CREATE TABLE IF NOT EXISTS request_response_pending (
+                session_id TEXT PRIMARY KEY,
+                content TEXT NOT NULL,
+                sent_at INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0))");
+    try {
+        c.prepared_exec(
+                "ALTER TABLE request_response_pending ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
+    } catch (...) {
+    }
+}
+
+void Client::_persist_request_response(const RequestResponseSend& send) {
+    auto c = core.database().conn();
+    ensure_request_response_table(c);
+    c.prepared_exec(
+            R"(INSERT INTO request_response_pending (session_id, content, sent_at, attempts)
+               VALUES (?1, ?2, ?3, ?4)
+               ON CONFLICT(session_id) DO UPDATE SET content = ?2, sent_at = ?3, attempts = ?4)",
+            oxenc::to_hex(send.who),
+            oxenc::to_hex(send.content),
+            epoch_ms(send.sent_at),
+            send.attempts);
+}
+
+void Client::_drop_request_response(const RequestResponseSend& send) {
+    core.database().conn().prepared_exec(
+            "DELETE FROM request_response_pending WHERE session_id = ?", oxenc::to_hex(send.who));
+}
+
+void Client::_notify_request_response(const RequestResponseSend& send, bool pending) {
+    // Only this control message is retried. The handler is how the screen learns it is still waiting.
+    _emit([who = oxenc::to_hex(send.who), pending](const callbacks& cbs) {
+        if (cbs.request_response)
+            cbs.request_response(who, pending);
+    });
+}
+
+int64_t Client::_dispatch_request_response(RequestResponseSend send) {
+    _persist_request_response(send);
+    _arm_request_response = send;
+    const auto id = core.send_dm(
+            std::span<const std::byte, 33>{send.who},
+            std::span<const std::byte>{send.content},
+            send.sent_at,
+            {},
+            std::chrono::hours{14 * 24},
+            true);
+    if (!_request_responses.count(id))
+        _request_responses.emplace(id, std::move(send));
+    _arm_request_response.reset();
+    return id;
+}
+
+int64_t Client::send_request_response(
+        std::span<const std::byte, 33> recipient,
+        std::span<const std::byte> content,
+        sys_ms sent_timestamp) {
+    return call_get([&] {
+        RequestResponseSend send;
+        std::copy(recipient.begin(), recipient.end(), send.who.begin());
+        send.content.assign(content.begin(), content.end());
+        send.sent_at = sent_timestamp;
+        return _dispatch_request_response(std::move(send));
+    });
+}
+
+void Client::retry_request_responses() {
+    call_get([this] {
+        auto c = core.database().conn();
+        ensure_request_response_table(c);
+        for (auto [who_hex, content_hex, sent_at, attempts] :
+             c.prepared_results<std::string, std::string, int64_t, int>(
+                     "SELECT session_id, content, sent_at, attempts FROM request_response_pending")) {
+            auto who_raw = oxenc::from_hex(who_hex);
+            auto body_raw = oxenc::from_hex(content_hex);
+            if (who_raw.size() != 33 || body_raw.empty())
+                continue;
+            RequestResponseSend send;
+            std::memcpy(send.who.data(), who_raw.data(), 33);
+            send.content.resize(body_raw.size());
+            std::memcpy(send.content.data(), body_raw.data(), body_raw.size());
+            send.sent_at = from_epoch_ms(sent_at);
+            send.attempts = attempts;
+            _dispatch_request_response(std::move(send));
+        }
+    });
+}
+
+bool Client::_take_request_response(int64_t core_id, core::MessageSendStatus status) {
+    RequestResponseSend send;
+    if (auto it = _request_responses.find(core_id); it != _request_responses.end()) {
+        send = it->second;
+    } else if (_arm_request_response) {
+        send = *_arm_request_response;
+        _request_responses.emplace(core_id, send);
+    } else {
+        return false;
+    }
+    if (!is_terminal(status))
+        return true;
+    if (status == core::MessageSendStatus::success) {
+        _request_responses.erase(core_id);
+        _drop_request_response(send);
+        _notify_request_response(send, false);
+        return true;
+    }
+    auto it = _request_responses.find(core_id);
+    if (it == _request_responses.end() || it->second.waiting)
+        return true;
+    it->second.waiting = true;
+    it->second.attempts += 1;
+    _persist_request_response(it->second);
+    _notify_request_response(send, true);
+    // Only this control message is retried. A chat send is not in _request_responses.
+    // Retries wait 5s, then double, and stop growing at 5 minutes.
+    const int shift = std::min(it->second.attempts - 1, 6);
+    const auto delay = std::min(
+            std::chrono::seconds{300}, std::chrono::seconds{5 * (1 << shift)});
+    call_later(delay, [this, core_id] {
+        auto pending = _request_responses.find(core_id);
+        if (pending == _request_responses.end())
+            return;
+        auto again = std::move(pending->second);
+        _request_responses.erase(pending);
+        again.waiting = false;
+        _dispatch_request_response(std::move(again));
+    });
+    return true;
+}
+
 void Client::_on_send_status(
         int64_t core_id,
         core::MessageSendStatus status,
         std::optional<std::string_view> swarm_hash) {
+    if (_take_request_response(core_id, status))
+        return;
     if (auto quiet = _quiet_sends.find(core_id); quiet != _quiet_sends.end()) {
         if (is_terminal(status)) {
             _quiet_sends.erase(quiet);

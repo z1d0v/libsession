@@ -133,6 +133,10 @@ struct callbacks {
             int64_t total,
             std::optional<Expected<void>> result)>
             display_picture_progress;
+
+    /// A message request response this account sent. `pending` stays true until the swarm
+    /// stores it. Only that control message is retried; a chat message is never one of these.
+    std::function<void(std::string session_id, bool pending)> request_response;
 };
 
 }  // namespace session::client

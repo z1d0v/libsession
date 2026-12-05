@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <deque>
 #include <filesystem>
@@ -243,6 +244,16 @@ class Client {
     /// @throws std::invalid_argument if the id is not a one-to-one conversation, or is our own.
     void set_blocked(const ConversationId& id, bool blocked, result_function<> cb);
     void set_blocked(const ConversationId& id, bool blocked, await_t);
+
+    /// Stores a message request response and retries it when the swarm does not.
+    /// A chat message is not sent from here, and a failed chat send is not retried from here.
+    int64_t send_request_response(
+            std::span<const std::byte, 33> recipient,
+            std::span<const std::byte> content,
+            sys_ms sent_timestamp);
+
+    /// Sends any request response still waiting from an earlier run of this account.
+    void retry_request_responses();
 
     /// Sends to a conversation named by id, creating it if it does not exist.
     ///
@@ -788,6 +799,18 @@ class Client {
     // far.  Tracked rather than left unregistered so that their statuses are dropped as they
     // arrive, instead of accumulating in _early_status against ids that will never be claimed.
     std::unordered_set<int64_t> _quiet_sends;
+
+    // A message request response, keyed by the core send id. Not a chat message: a failure
+    // here is retried, and a chat send is never entered in this map.
+    struct RequestResponseSend {
+        std::array<std::byte, 33> who{};
+        std::vector<std::byte> content;
+        sys_ms sent_at{};
+        int attempts = 0;
+        bool waiting = false;
+    };
+    std::optional<RequestResponseSend> _arm_request_response;
+    std::unordered_map<int64_t, RequestResponseSend> _request_responses;
 
     // The actual work, all of it assuming it is already on the loop thread.  The public methods
     // above are dispatches onto that thread and nothing else; these are where the database is
@@ -1493,11 +1516,18 @@ class Client {
     core::callbacks _core_callbacks();
     void _init();
 
+    void _on_message_request_response(
+            core::ReceivedMessage&& msg, const SessionProtos::Content& content);
     void _on_message_received(core::ReceivedMessage&& msg);
     void _on_send_status(
             int64_t core_id,
             core::MessageSendStatus status,
             std::optional<std::string_view> swarm_hash);
+    bool _take_request_response(int64_t core_id, core::MessageSendStatus status);
+    void _persist_request_response(const RequestResponseSend& send);
+    void _drop_request_response(const RequestResponseSend& send);
+    void _notify_request_response(const RequestResponseSend& send, bool pending);
+    int64_t _dispatch_request_response(RequestResponseSend send);
 
     // Applies what a config merge changed to the tables that answer queries about it.
     //
