@@ -126,10 +126,18 @@ void attach_wire_expiry(Message& message) {
 
 static void attach_sender_profile(SessionProtos::DataMessage& data, const config::UserProfile& profile) {
     auto name = profile.get_name();
-    if (!name || name->empty())
+    auto pic = profile.get_profile_pic();
+    const bool has_name = name && !name->empty();
+    const bool has_pic = !pic.empty() && pic.key.size() == 32;
+    if (!has_name && !has_pic)
         return;
     auto* shown = data.mutable_profile();
-    shown->set_displayname(std::string{*name});
+    if (has_name)
+        shown->set_displayname(std::string{*name});
+    if (has_pic) {
+        shown->set_profilepicture(pic.url);
+        data.set_profilekey(reinterpret_cast<const char*>(pic.key.data()), pic.key.size());
+    }
     auto seconds = epoch_seconds(profile.get_profile_updated());
     if (seconds > 0)
         shown->set_lastupdateseconds(static_cast<uint64_t>(seconds));
@@ -6508,10 +6516,43 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
         return;
     }
 
-    // Receipts, typing indicators, shared config, and pro messages are not conversation lines.
+    // Typing indicators and read receipts are ephemeral signals, not conversation lines.
+    if (content.has_typingmessage()) {
+        if (!is_me(msg.sender_session_id) && msg.sender_session_id[0] == std::byte{0x05}) {
+            const auto& tm = content.typingmessage();
+            const bool started = tm.action() == SessionProtos::TypingMessage::STARTED;
+            const auto ts = tm.has_timestamp()
+                    ? from_epoch_ms(static_cast<int64_t>(tm.timestamp()))
+                    : msg.timestamp;
+            _emit([cid = ConversationId::dm(msg.sender_session_id), started, ts](
+                          const callbacks& cbs) mutable {
+                if (cbs.typing_indicator)
+                    cbs.typing_indicator(std::move(cid), started, ts);
+            });
+        }
+        return;
+    }
+    if (content.has_receiptmessage()) {
+        if (!is_me(msg.sender_session_id) && msg.sender_session_id[0] == std::byte{0x05}) {
+            const auto& rm = content.receiptmessage();
+            if (rm.type() == SessionProtos::ReceiptMessage::READ && rm.timestamp_size() > 0) {
+                std::vector<sys_ms> timestamps;
+                timestamps.reserve(static_cast<size_t>(rm.timestamp_size()));
+                for (int i = 0; i < rm.timestamp_size(); ++i)
+                    timestamps.push_back(from_epoch_ms(static_cast<int64_t>(rm.timestamp(i))));
+                _emit([cid = ConversationId::dm(msg.sender_session_id),
+                       timestamps = std::move(timestamps)](const callbacks& cbs) mutable {
+                    if (cbs.read_receipt)
+                        cbs.read_receipt(std::move(cid), std::move(timestamps));
+                });
+            }
+        }
+        return;
+    }
+
+    // Shared config and pro messages are not conversation lines.
     // A call, a reaction, a group invite, and content this client cannot parse are kept.
-    if (content.has_receiptmessage() || content.has_typingmessage()
-        || content.has_sharedconfigmessage() || content.has_promessage())
+    if (content.has_sharedconfigmessage() || content.has_promessage())
         return;
     if (!content.has_datamessage()) {
         if (!content.has_callmessage()

@@ -137,6 +137,12 @@ struct callbacks {
     /// A message request response this account sent. `pending` stays true until the swarm
     /// stores it. Only that control message is retried; a chat message is never one of these.
     std::function<void(std::string session_id, bool pending)> request_response;
+
+    /// Incoming typing indicator (started / stopped) from a DM contact.
+    std::function<void(ConversationId&&, bool typing, sys_ms timestamp)> typing_indicator;
+
+    /// Incoming read receipt from a DM contact naming the message timestamps they read.
+    std::function<void(ConversationId&&, std::vector<sys_ms>&& timestamps)> read_receipt;
 };
 
 }  // namespace session::client
