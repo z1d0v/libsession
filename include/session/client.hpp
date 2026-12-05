@@ -1017,6 +1017,7 @@ class Client {
             const std::string& query,
             const Bind&... bind);
     void _load_attachments(sqlite::Connection& c, std::vector<Message>& msgs);
+    void _load_recipient_store(sqlite::Connection& c, std::vector<Message>& msgs);
     void _load_reply_targets(
             sqlite::Connection& c, const ConversationId& convo, std::vector<Message>& msgs);
 
@@ -1644,7 +1645,8 @@ class Client {
             int64_t client_id,
             core::MessageSendStatus status,
             bool sync,
-            std::optional<std::string_view> swarm_hash);
+            std::optional<std::string_view> swarm_hash,
+            bool recipient_stored_hash = false);
 
     // Runs `invoke` against the application's handlers, swallowing and logging anything it throws:
     // a broken listener is not something a data model can do anything about.

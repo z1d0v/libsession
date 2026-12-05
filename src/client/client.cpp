@@ -183,6 +183,7 @@ static SendState state_for(core::MessageSendStatus status) {
         case core::MessageSendStatus::sending:
         case core::MessageSendStatus::retrying: return SendState::sending;
         case core::MessageSendStatus::success: return SendState::sent;
+        case core::MessageSendStatus::rejected:
         case core::MessageSendStatus::network_error:
         case core::MessageSendStatus::no_network:
         case core::MessageSendStatus::encrypt_failed: return SendState::failed;
@@ -199,6 +200,7 @@ static std::optional<std::string_view> opt_view(const std::optional<std::string>
 static bool is_terminal(core::MessageSendStatus status) {
     switch (status) {
         case core::MessageSendStatus::success:
+        case core::MessageSendStatus::rejected:
         case core::MessageSendStatus::network_error:
         case core::MessageSendStatus::no_network:
         case core::MessageSendStatus::encrypt_failed: return true;
@@ -474,6 +476,10 @@ void Client::_init() {
     // Core's send queue is in-memory, so anything still mid-flight when the last run ended is not
     // resumed and its outcome is unknowable.  Say so rather than guessing either way.
     auto c = core.database().conn();
+    c.prepared_exec(
+            R"(CREATE TABLE IF NOT EXISTS message_recipient_store (
+                message INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                stored INTEGER NOT NULL))");
     c.prepared_exec(
             R"(
         UPDATE messages SET send_state = ? WHERE send_state IN (?, ?)
@@ -3879,6 +3885,29 @@ static bool gallery_viewable(const std::vector<Attachment>& attachments) {
 // on every render, so the per-message alternative pays its cost there.  The placeholder list makes
 // this a distinct query string per page size, and so one prepared-statement cache entry per limit
 // an application actually asks for -- few, since a page size is normally fixed.
+void Client::_load_recipient_store(sqlite::Connection& c, std::vector<Message>& msgs) {
+    if (msgs.empty())
+        return;
+
+    std::unordered_map<int64_t, Message*> by_id;
+    for (auto& m : msgs)
+        by_id.emplace(m.id, &m);
+
+    auto st = c.prepared_st(
+            "SELECT message, stored FROM message_recipient_store WHERE message IN ({})"_format(
+                    sqlite::placeholders(msgs.size())));
+
+    int n = 1;
+    for (const auto& m : msgs)
+        st->bind(n++, m.id);
+
+    for (auto&& [message, stored] : sqlite::IterableStatementWrapper<int64_t, int>{std::move(st)}) {
+        auto found = by_id.find(message);
+        if (found != by_id.end())
+            found->second->recipient_stored = (stored != 0);
+    }
+}
+
 void Client::_load_attachments(sqlite::Connection& c, std::vector<Message>& msgs) {
     if (msgs.empty())
         return;
@@ -4024,6 +4053,7 @@ std::vector<Message> Client::_build_messages(
     // Done here rather than by each caller so that every path that produces Messages produces whole
     // ones: a Message with its attachments silently missing is worse than no accessor at all.
     _load_attachments(c, out);
+    _load_recipient_store(c, out);
 
     // Only now can the question be answered, since it is about the attachments.  A stored decision
     // that the current rule no longer supports is dropped rather than honoured -- and dropped in
@@ -4503,7 +4533,12 @@ void Client::_dispatch_sends(
     // send_dm() reports its first status synchronously, i.e. before we knew the id to map it to.
     if (auto stashed = _early_status.extract(core_id)) {
         auto& [status, hash] = stashed.mapped();
-        _apply_send_status(client_id, status, false, to_self ? opt_view(hash) : std::nullopt);
+        _apply_send_status(
+                client_id,
+                status,
+                false,
+                to_self ? opt_view(hash) : std::nullopt,
+                hash && !hash->empty());
     }
 
     if (!to_self) {
@@ -4937,6 +4972,9 @@ bool Client::_retry_send(int64_t client_id, Conversation::upload_progress on_upl
                                    "SELECT COUNT(*) FROM message_attachments WHERE message = ? AND "
                                    "url IS NULL",
                                    client_id) > 0;
+
+        c.prepared_exec(
+                "DELETE FROM message_recipient_store WHERE message = ? AND stored = 0", client_id);
 
         // Only worth saying while there is uploading left to do; otherwise the message goes
         // straight back to a send, and _finish_attachment_send sets that state itself.
@@ -6281,6 +6319,9 @@ void Client::_fail_attachment_send(int64_t client_id, bool permanent) {
                 state,
                 state,
                 client_id);
+        c.prepared_exec(
+                "INSERT OR IGNORE INTO message_recipient_store (message, stored) VALUES (?, 0)",
+                client_id);
     }
 
     _emit_message(false, client_id);
@@ -6680,8 +6721,9 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
                            reply_author,
                            reply_ts,
                            reply_msgid) > 0;
-        // Retrieving a row we already stored is the same proof a new insert uses.
-        // Both columns become sent. The row is already on the swarm.
+        // Retrieving our own swarm copy proves the sync copy is stored.
+        // It does not prove the recipient swarm stored the message, so the
+        // recipient column is left as the store left it.
         if (!inserted && outgoing && msgid) {
             auto existing = c.prepared_maybe_get<int64_t>(
                     "SELECT id FROM messages WHERE conversation = ? AND outgoing = 1 AND msgid = ?",
@@ -6691,14 +6733,12 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
                 client_id = *existing;
                 const int stored = static_cast<int>(SendState::sent);
                 noticed = c.prepared_exec(
-                                  "UPDATE messages SET send_state = ?, sync_send_state = ? "
-                                  "WHERE id = ? AND (send_state IS NULL OR send_state != ? "
-                                  "OR sync_send_state IS NULL OR sync_send_state != ?)",
-                                  stored,
+                                  "UPDATE messages SET sync_send_state = ? "
+                                  "WHERE id = ? AND (sync_send_state IS NULL OR sync_send_state != ?)",
                                   stored,
                                   client_id,
-                                  stored,
                                   stored) > 0;
+                log::info(cat, "Sync copy of message {} is stored; recipient state was not changed", client_id);
                 if (!msg.hash.empty()) {
                     noticed = c.prepared_exec(
                                       "UPDATE messages SET swarm_hash = ? "
@@ -6971,14 +7011,20 @@ void Client::_on_send_status(
     auto [client_id, own_swarm] = it->second;
     if (is_terminal(status))
         _send_ids.erase(it);
-    _apply_send_status(client_id, status, false, own_swarm ? swarm_hash : std::nullopt);
+    _apply_send_status(
+            client_id,
+            status,
+            false,
+            own_swarm ? swarm_hash : std::nullopt,
+            swarm_hash && !swarm_hash->empty());
 }
 
 void Client::_apply_send_status(
         int64_t client_id,
         core::MessageSendStatus status,
         bool sync,
-        std::optional<std::string_view> swarm_hash) {
+        std::optional<std::string_view> swarm_hash,
+        bool recipient_stored_hash) {
     auto state = state_for(status);
     std::optional<ConversationId> convo;
     {
@@ -7000,6 +7046,19 @@ void Client::_apply_send_status(
                                "UPDATE messages SET swarm_hash = ? WHERE id = ? AND swarm_hash IS "
                                "NULL",
                                *swarm_hash,
+                               client_id) > 0;
+
+        if (!sync && recipient_stored_hash)
+            changed |= c.prepared_exec(
+                               "INSERT OR REPLACE INTO message_recipient_store (message, stored) "
+                               "VALUES (?, 1)",
+                               client_id) > 0;
+        else if (!sync && (status == core::MessageSendStatus::rejected ||
+                           status == core::MessageSendStatus::no_network ||
+                           status == core::MessageSendStatus::encrypt_failed))
+            changed |= c.prepared_exec(
+                               "INSERT OR IGNORE INTO message_recipient_store (message, stored) "
+                               "VALUES (?, 0)",
                                client_id) > 0;
 
         if (changed) {

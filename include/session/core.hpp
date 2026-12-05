@@ -567,7 +567,7 @@ class Core {
             config::Namespace ns,
             std::vector<std::byte> payload,
             std::chrono::milliseconds ttl,
-            std::function<void(bool success, std::optional<std::string_view> swarm_hash)>
+            std::function<void(MessageSendStatus status, std::optional<std::string_view> swarm_hash)>
                     on_complete);
 
     // Constructs a sqlite::Database from the subset of opts that satisfy sqlite::DatabaseOption.

@@ -174,6 +174,11 @@ struct Message {
     /// and `send_state` already describes the only send there was.
     std::optional<SendState> sync_send_state;
 
+    /// Outcome of the recipient-swarm store: true when a 2xx response included a hash, false when
+    /// the recipient swarm rejected the store or the message never reached a swarm, nullopt when
+    /// the outcome is unknown.
+    std::optional<bool> recipient_stored;
+
     /// Swarm-assigned hash of the copy of this message held in *our own* swarm: for an incoming
     /// message the one we retrieved, and for an outgoing one the copy we deposit for our other
     /// devices (which for a note to self is the only copy there is).  The copy sent to someone

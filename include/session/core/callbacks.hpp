@@ -66,6 +66,7 @@ enum class MessageSendStatus {
     network_error,   ///< The swarm lookup or store request failed (terminal).
     no_network,      ///< No network object is attached.
     encrypt_failed,  ///< Encryption failed (should not normally happen).
+    rejected,        ///< The swarm node rejected the store request (terminal).
 };
 
 /// Struct holding application callbacks to fire when libsession Core events happen to allow the

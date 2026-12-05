@@ -1576,7 +1576,8 @@ void Core::_send_to_swarm(
         config::Namespace ns,
         std::vector<std::byte> payload,
         std::chrono::milliseconds ttl,
-        std::function<void(bool success, std::optional<std::string_view> swarm_hash)> on_complete) {
+        std::function<void(MessageSendStatus status, std::optional<std::string_view> swarm_hash)>
+                on_complete) {
     // Non-owning: the Network is ours alone, and callbacks below must not keep it alive -- doing so
     // could make the loop thread the last owner and run ~Network there.
     auto* net = _network.get();
@@ -1667,7 +1668,25 @@ void Core::_send_to_swarm(
                         log::warning(cat, "Could not read stored message hash: {}", e.what());
                     }
                 }
-                on_complete(res.ok(), hash ? std::optional<std::string_view>{*hash} : std::nullopt);
+                // A 2xx with no hash did not confirm the store. Sent requires the hash.
+                if (res.ok() && !hash)
+                    log::warning(cat, "Store answer had no hash; not marking the message sent");
+                const bool stored = res.ok() && hash && !hash->empty();
+                // Only an explicit 4xx client rejection from the storage server proves
+                // the store was refused; 408 (timeout), 421 (redirect exhausted),
+                // 429 (rate-limited), 5xx, and onion-hop errors remain ambiguous.
+                const bool rejected = !res.timeout
+                        && res.status_code >= 400
+                        && res.status_code < 500
+                        && res.status_code != 408
+                        && res.status_code != 421
+                        && res.status_code != 429;
+                const auto outcome = stored
+                        ? MessageSendStatus::success
+                        : (rejected ? MessageSendStatus::rejected : MessageSendStatus::network_error);
+                on_complete(
+                        outcome,
+                        stored ? std::optional<std::string_view>{*hash} : std::nullopt);
             });
 }
 
@@ -1754,14 +1773,11 @@ void Core::_do_send_dm(
                 config::Namespace::Default,
                 std::move(payload),
                 ttl,
-                [this, message_id](bool success, std::optional<std::string_view> swarm_hash) {
+                [this, message_id](
+                        MessageSendStatus status, std::optional<std::string_view> swarm_hash) {
                     if (callbacks.message_send_status) {
                         try {
-                            callbacks.message_send_status(
-                                    message_id,
-                                    success ? MessageSendStatus::success
-                                            : MessageSendStatus::network_error,
-                                    swarm_hash);
+                            callbacks.message_send_status(message_id, status, swarm_hash);
                         } catch (const std::exception& e) {
                             log::error(cat, "message_send_status callback threw: {}", e.what());
                         }
